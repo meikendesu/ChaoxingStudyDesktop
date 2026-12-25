@@ -22,7 +22,7 @@ AI 配置：
 旧密钥库和会话的 Windows DPAPI 加密与当前 Windows 用户相关。
 
 运行资源：
-Assets 内页面、网页代理、字体解析器、映射表和许可证属于必要资源，不要删除。
+Assets 内页面、网页代理、字体解析器、映射表、内置 OCR 资源和许可证属于必要资源，不要删除。
 测试页面、调试符号、真实密钥和登录资料不随 ZIP 分发。
 固定版 WebView2 不会自动升级；后续需重新构建部署包以更新浏览器。
 按“开始自动播放”启用视频流程与防暂停；按“停止自动流程与播放”同时停止自动答题和后续提交。
@@ -31,8 +31,7 @@ Assets 内页面、网页代理、字体解析器、映射表和许可证属于�
 独立浏览器课程后台已移除；当前课程的章节进度、自动切章和恢复上次课程继续保留。
 WebView2 默认右键菜单已关闭；每次启动默认全局静音，可随时取消。
 
-图片文字 OCR（额外依赖）：
-需独立安装 Tesseract 5 与 chi_sim、eng 语言包，本包不携带引擎。安装入口 https://github.com/UB-Mannheim/tesseract/wiki
-默认检测当前用户或 Program Files 下的 Tesseract-OCR，也可在 .env 设置 CX_OCR_PATH=完整的tesseract.exe路径。
-详细说明见同目录 OCR使用说明.md；缺失引擎、低置信度或未识别图片不会被当成已完成题目。
+字体解密与图片文字 OCR（已内置）：
+已随包内置原脚本同款 Typr 字体解密（直接还原 .font-cxsecret 文本）与 html2canvas@1.4.1 + Tesseract.js@2.1.0（chi_sim）离线 OCR，无需另行安装 Tesseract 5。
+详细说明见同目录 OCR使用说明.md；请勿删除 Assets/vendor 下的字体与 OCR 资源文件。
 OCR 只提取文字，公式、示意图和复杂图文题仍需人工核对。

@@ -238,6 +238,7 @@ public partial class MainWindow : Window
             stateSwitched = true;
             browser = pool.ActiveHost;
             study = pool.ActiveStudy;
+            if (study is not null) study.CollectDiagnostics = AcceptancePath is not null || DumpTarget is not null;
             settings = new SettingsStore(activeRoot);
             taskStore = new TaskStateStore(activeRoot);
             // ④ 结果回传：只更新标签高亮与日志；顺带读取目标实例已有的标题/后退状态，不触发任何加载。

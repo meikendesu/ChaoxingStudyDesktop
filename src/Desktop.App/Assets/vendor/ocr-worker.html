@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>OCR Worker</title>
+  <script src="./tesseract.min.js"></script>
+</head>
+<body>
+<script>
+(() => {
+  'use strict';
+  const base = new URL('.', location.href).href.replace(/\/$/, '');
+  const jobs = new Map();
+  let workerPromise = null;
+  let workerInstance = null;
+
+  const ensureWorker = () => {
+    if (!workerPromise) {
+      workerPromise = (async () => {
+        if (typeof Tesseract === 'undefined' || typeof Tesseract.createWorker !== 'function') {
+          throw new Error('Tesseract.js 未就绪');
+        }
+        const worker = Tesseract.createWorker({
+          workerPath: base + '/worker.min.js',
+          corePath: base + '/tesseract-core.wasm.js',
+          langPath: base,
+          workerBlobURL: false,
+          cacheMethod: 'none',
+          gzip: true,
+          logger: () => {}
+        });
+        await worker.load();
+        await worker.loadLanguage('chi_sim');
+        await worker.initialize('chi_sim');
+        workerInstance = worker;
+        return worker;
+      })().catch(error => {
+        workerPromise = null;
+        workerInstance = null;
+        throw error;
+      });
+    }
+    return workerPromise;
+  };
+
+  const normalizeText = raw => String(raw || '').replace(/\r\n?/g, '\n').trim();
+
+  window.__studyOcr = {
+    ready: () => (typeof Tesseract !== 'undefined' && typeof Tesseract.createWorker === 'function') ? 'ready' : 'loading',
+    start: (jobId, dataUrl) => {
+      const key = String(jobId || '');
+      if (!key || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) {
+        return 'invalid';
+      }
+      jobs.set(key, { status: 'running' });
+      (async () => {
+        try {
+          const worker = await ensureWorker();
+          const { data } = await worker.recognize(dataUrl);
+          const text = normalizeText(data?.text);
+          const confidence = Number.isFinite(data?.confidence) ? Number(data.confidence) : 0;
+          jobs.set(key, { status: 'done', text, confidence });
+        } catch (error) {
+          jobs.set(key, { status: 'error', error: String(error?.message || error || 'OCR failed') });
+        }
+      })();
+      return 'started';
+    },
+    poll: jobId => {
+      const key = String(jobId || '');
+      const state = jobs.get(key);
+      if (!state) return { status: 'missing' };
+      if (state.status !== 'running') jobs.delete(key);
+      return state;
+    },
+    terminate: () => {
+      const current = workerInstance;
+      workerInstance = null;
+      workerPromise = null;
+      jobs.clear();
+      if (current && typeof current.terminate === 'function') {
+        try { current.terminate(); } catch (_) {}
+      }
+      return true;
+    }
+  };
+})();
+</script>
+</body>
+</html>

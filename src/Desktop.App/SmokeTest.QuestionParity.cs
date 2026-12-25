@@ -175,29 +175,58 @@ internal static partial class SmokeTest
         Require(await view.ExecuteScriptAsync("window.fullSubmit") == "1", "整卷提交次数不正确");
     }
 
-    private static async Task VerifyOcrEngineAsync(BrowserHost browser, WebView2 view, string root)
+    private static async Task VerifyOcrEngineAsync(MainWindow window, BrowserHost browser, WebView2 view, string root)
     {
-        var executable = OcrClient.ResolveExecutable(Path.Combine(root, ".env"));
-        if (!System.IO.File.Exists(executable)) throw new InvalidOperationException("OCR 实机验收需要已安装的 Tesseract。");
-        var client = new OcrClient(executable, Path.Combine(root, "ocr-work"));
+        var engine = window.GetOrCreateOcrEngineForTest();
         using var study = new StudyBrowser(view.CoreWebView2, browser);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(120));
         await NavigateAndRead(browser, BrowserPolicy.LocalStartUrl);
         await view.ExecuteScriptAsync("""
-            document.body.innerHTML=`<section class='questionLi'><h3>单选题：<img id='stem'></h3><label><input type='radio' name='x'><img id='answer'></label><label><input type='radio' name='x'>Five</label></section>`;
-            const make=text=>{const c=document.createElement('canvas');c.width=1100;c.height=110;const x=c.getContext('2d');x.fillStyle='white';x.fillRect(0,0,c.width,c.height);x.fillStyle='black';x.font='48px Microsoft YaHei';x.fillText(text,20,75);return c.toDataURL()};
-            document.querySelector('#stem').src=make('What is two plus two?');document.querySelector('#answer').src=make('Four');
+            document.body.innerHTML=`<section class='questionLi'><h3>单选题：<img id='stem'></h3><label><input type='radio' name='x'><img id='answer'></label><label><input type='radio' name='x'>五</label></section>`;
+            const make=text=>{const c=document.createElement('canvas');c.width=1100;c.height=120;const x=c.getContext('2d');x.fillStyle='white';x.fillRect(0,0,c.width,c.height);x.fillStyle='black';x.font='56px Microsoft YaHei';x.fillText(text,30,82);return c.toDataURL()};
+            document.querySelector('#stem').src=make('一加一等于几');document.querySelector('#answer').src=make('答案是二');
             window.chineseOcrImage=make('学习助手 你好世界');
             """);
-        await Task.Delay(100);
-        await study.PrepareOcrAsync(client, CancellationToken.None);
-        var top = (await study.ReadAsync(CancellationToken.None)).Single(f => f.Frame is null);
-        Require(top.Snapshot.Questions.Single().Kind == "single" && top.Snapshot.Questions[0].Text.Contains("two") && top.Snapshot.Questions[0].Options[0].Contains("Four"), "真实 OCR 题干/选项识别失败：" + study.OcrDiagnostic);
-        Require(await study.FillAsync(top, top.Snapshot.Questions[0], new AiAnswer([0], []), CancellationToken.None), "真实图片题未正确填写");
+        await Task.Delay(100, deadline.Token);
+        await study.PrepareOcrAsync(engine, deadline.Token);
+        var top = (await study.ReadAsync(deadline.Token)).Single(f => f.Frame is null);
+        Require(top.Snapshot.Questions.Single().Kind == "single" &&
+            top.Snapshot.Questions[0].Text.Replace(" ", "").Contains("一加一") &&
+            top.Snapshot.Questions[0].Options[0].Replace(" ", "").Contains("二"),
+            "内置 Tesseract.js 图片题干/选项识别失败：" + study.OcrDiagnostic + " / " + top.Snapshot.Questions[0].Text + " / " + string.Join("|", top.Snapshot.Questions[0].Options));
+        Require(await study.FillAsync(top, top.Snapshot.Questions[0], new AiAnswer([0], []), deadline.Token), "真实图片题未正确填写");
+
         var data = JsonSerializer.Deserialize<string>(await view.ExecuteScriptAsync("window.chineseOcrImage"))!;
-        var chinese = await client.RecognizeAsync(Convert.FromBase64String(data[22..]), CancellationToken.None);
-        Require(chinese.Usable && chinese.Text.Replace(" ", "").Contains("学习助手"), "真实中文图片 OCR 失败");
-        Require(!System.IO.Directory.EnumerateFileSystemEntries(Path.Combine(root, "ocr-work")).Any(), "OCR 临时图片未清理");
-        System.IO.File.WriteAllText(Path.Combine(root, "ocr-check.json"), JsonSerializer.Serialize(new { Success = true, Engine = System.IO.Path.GetFileName(executable), chinese.Confidence, ImageQuestion = true, ImageOption = true, Chinese = true, TemporaryImagesRemoved = true }));
+        var chinese = await engine.RecognizeAsync(Convert.FromBase64String(data[22..]), deadline.Token);
+        Require(chinese.Usable && chinese.Text.Replace(" ", "").Contains("学习助手"),
+            "内置 Tesseract.js 中文图片 OCR 失败：" + chinese.Text);
+
+        // 验证原脚本路径：未映射 .font-cxsecret 元素通过 html2canvas 截图后送入内置 Tesseract.js 识别。
+        await view.ExecuteScriptAsync("""
+            document.body.innerHTML=`<section class='questionLi'><h3 class='font-cxsecret' style='display:inline-block;padding:12px 20px;font:42px Microsoft YaHei;color:#000;background:#fff'>学习助手测试</h3>
+              <label><input type='radio' name='f'>甲</label><label><input type='radio' name='f'>乙</label></section>`;
+            """);
+        await Task.Delay(100, deadline.Token);
+        await study.PrepareOcrAsync(engine, deadline.Token);
+        Require(await view.ExecuteScriptAsync("typeof window.__studyHtml2Canvas === 'function' && window.__studyDesktop.ocrCaptureResult().count >= 1") == "true",
+            "字体 OCR 回退未通过 html2canvas 截图");
+        var fontOcrTop = (await study.ReadAsync(deadline.Token)).Single(f => f.Frame is null);
+        Require(fontOcrTop.Snapshot.Questions.Single().Kind == "single" &&
+            fontOcrTop.Snapshot.Questions[0].Text.Replace(" ", "").Contains("学习助手"),
+            "html2canvas + Tesseract.js 字体回退识别失败：" + study.OcrDiagnostic + " / " + fontOcrTop.Snapshot.Questions[0].Text);
+
+        System.IO.File.WriteAllText(Path.Combine(root, "ocr-check.json"), JsonSerializer.Serialize(new
+        {
+            Success = true,
+            Engine = "Tesseract.js@2.1.0+html2canvas@1.4.1",
+            Language = "chi_sim",
+            chinese.Confidence,
+            ImageQuestion = true,
+            ImageOption = true,
+            FontHtml2CanvasOcr = true,
+            Chinese = true,
+            TemporaryImagesWritten = false
+        }));
     }
 
     private static async Task VerifyOcrBindingAsync(BrowserHost browser, WebView2 view)

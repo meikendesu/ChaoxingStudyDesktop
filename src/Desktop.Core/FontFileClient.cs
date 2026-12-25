@@ -9,6 +9,21 @@ public sealed class FontFileClient(HttpClient http)
         (uri.Host == "chaoxing.com" || uri.Host.EndsWith(".chaoxing.com", StringComparison.OrdinalIgnoreCase) ||
          uri.Host == "xuexitong.com" || uri.Host.EndsWith(".xuexitong.com", StringComparison.OrdinalIgnoreCase));
 
+    // 旧版超星课程图片/字体偶见 http://p.ananas.chaoxing.com 等链接；自动升级为 HTTPS 后再校验，绝不走明文 HTTP。
+    public static bool TryNormalizeAllowed(string rawUrl, out Uri normalized)
+    {
+        normalized = null!;
+        if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out var uri)) return false;
+        if (uri.Scheme == "http" && uri.UserInfo.Length == 0)
+        {
+            var builder = new UriBuilder(uri) { Scheme = "https", Port = uri.IsDefaultPort ? -1 : uri.Port };
+            uri = builder.Uri;
+        }
+        if (!IsAllowed(uri)) return false;
+        normalized = uri;
+        return true;
+    }
+
     public async Task<byte[]> DownloadAsync(Uri uri, CancellationToken cancellation)
     {
         for (var redirect = 0; redirect < 5; redirect++)

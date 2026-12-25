@@ -103,7 +103,7 @@ public sealed class BrowserHost(WebView2 view, string dataRoot, EventLog log, st
         if (sameOrigin && System.Text.RegularExpressions.Regex.IsMatch(args.Message, "未作答|未答|漏答|未完成|未填写"))
         { AutomaticSubmissionBlocked = true; log.Write("WARN", "网页提示仍有未完成题目，已停止提交确认。"); return; }
         if (sameOrigin && (args.Kind == CoreWebView2ScriptDialogKind.Alert ||
-            args.Kind == CoreWebView2ScriptDialogKind.Confirm && System.Text.RegularExpressions.Regex.IsMatch(args.Message, "提交|交卷")))
+            args.Kind == CoreWebView2ScriptDialogKind.Confirm && System.Text.RegularExpressions.Regex.IsMatch(args.Message, "提交|交卷|确定|确认|继续|保存")))
         { args.Accept(); return; }
         // 其余弹窗仍交给用户；异步调度避免在 WebView2 回调内启动嵌套消息循环。
         var deferral = args.GetDeferral();

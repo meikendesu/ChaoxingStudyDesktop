@@ -75,6 +75,7 @@ public sealed class AccountWebViewPool : IDisposable
     }
 
     public string ActiveId { get; private set; } = "";
+    public CoreWebView2Environment? SharedEnvironment => environment;
     public int Count => views.Count;
     public IReadOnlyCollection<string> InstanceIds => views.Keys;
     public AccountWebView? Find(string id) => views.GetValueOrDefault(id);

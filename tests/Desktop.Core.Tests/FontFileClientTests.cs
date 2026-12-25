@@ -50,4 +50,16 @@ public sealed class FontFileClientTests
         cancellation.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => task);
     }
+
+    [Fact]
+    public void Normalize_upgrades_legacy_http_chaoxing_asset_urls_and_rejects_external_hosts()
+    {
+        Assert.True(FontFileClient.TryNormalizeAllowed("http://p.ananas.chaoxing.com/star4/demo.png", out var upgraded));
+        Assert.Equal("https://p.ananas.chaoxing.com/star4/demo.png", upgraded.AbsoluteUri);
+        Assert.True(FontFileClient.TryNormalizeAllowed("https://mooc1.xuexitong.com/font.ttf", out var direct));
+        Assert.Equal("https://mooc1.xuexitong.com/font.ttf", direct.AbsoluteUri);
+        Assert.False(FontFileClient.TryNormalizeAllowed("http://chaoxing.com.evil.test/demo.png", out _));
+        Assert.False(FontFileClient.TryNormalizeAllowed("http://user:pass@p.ananas.chaoxing.com/demo.png", out _));
+        Assert.False(FontFileClient.TryNormalizeAllowed("javascript:alert(1)", out _));
+    }
 }

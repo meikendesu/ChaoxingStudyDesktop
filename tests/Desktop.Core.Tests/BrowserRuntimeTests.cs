@@ -99,6 +99,14 @@ public sealed class BrowserRuntimeTests : IDisposable
         Assert.False(File.Exists(Path.Combine(root, "cache", "escape.pak")));
     }
 
+    [Fact]
+    public void Tampered_source_file_surfaces_invalid_data_directly()
+    {
+        var source = CreateBundle();
+        File.WriteAllText(Path.Combine(source, "resources", "test.pak"), "tampered");
+        Assert.Throws<InvalidDataException>(() => BrowserRuntime.Prepare(Path.Combine(root, "app"), Path.Combine(root, "cache")));
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(root)) Directory.Delete(root, true);

@@ -94,7 +94,7 @@ internal static partial class SmokeTest
             await VerifyReadOnlyReviewAsync(window, browser, view);
             await VerifyOcrBindingAsync(browser, view);
             await VerifyOcrScriptParityAsync(browser, view);
-            await VerifyOcrEngineAsync(browser, view, root);
+            await VerifyOcrEngineAsync(window, browser, view, root);
             await VerifyFullPaperAsync(browser, view);
             await VerifyAdditionalScriptParityAsync(browser, view);
             await VerifyQuestionParityAsync(browser, view);
@@ -186,6 +186,7 @@ internal static partial class SmokeTest
                 Require(cookies.All(cookie => cookie.Name != "desktop_smoke"), "浏览器资料未清除");
                 Require(AiConfiguration.LoadFile(Path.Combine(root, ".env")).ApiKey == testKey, "清除登录错误删除了模型密钥");
                 Require(new SessionCookieStore(root).Read().Length == 0, "清除登录后仍残留会话恢复文件");
+                await VerifyCoreParityFixesAsync(window, browser, view, root);
                 await VerifyCourseWorkflowAsync(window, browser, view, root);
                 await VerifyAccountWebViewPoolAsync(window, browser, view, root);
             }
@@ -195,7 +196,7 @@ internal static partial class SmokeTest
                 BrowserVersion = view.CoreWebView2.Environment.BrowserVersionString,
                 BundledWebView2 = bundledRuntime is not null,
                 BundledDotNet = bundledDotNet,
-                Checks = new[] { "native-settings", "env-settings", "mute-toggle", "no-context-menu", "bridge", "cancel", "profile-persistence", "nested-cross-origin", "real-media-play-stop-ended", "chapter-once", "answer-fill-stale-rejection", "nested-task-click", "task-navigation-rerender", "computed-font-family", "hidden-task-frame", "quiz-active-no-replay", "quiz-current-no-reopen", "ueditor-blank-sync", "rich-blank-submit-readback", "atomic-question-containers", "original-option-layouts", "id-and-answer-cache", "async-pagination-no-duplicate", "full-paper-view", "image-ocr-binding", "font-ocr-fallback", "real-tesseract-chinese-and-image-options", "accessible-question-and-options", "title-priority", "nearby-mark-name", "local-save-once", "nested-option-label-dedup", "media-loading-buffer-error", "autoplay-blocked-play-button-click", "incomplete-answer-isolation", "overview-playback-persistence", "account-webview-one-to-one", "account-webview-hidden-preload", "account-webview-reuse-on-switch", "account-webview-profile-isolation", "account-webview-add-remove-sync", "account-webview-no-reload", "ocr-question-cleaning-parity", "ocr-option-aria-label-parity", "ocr-private-use-fallback", "course-page-vs-study-page", "course-task-point-completion-check", "course-flow-first-pending-task", "course-flow-finish-dialog", "course-flow-already-completed-dialog", "course-page-no-navigation", "account-autoplay-state-continuity" }
+                Checks = new[] { "native-settings", "env-settings", "mute-toggle", "no-context-menu", "bridge", "cancel", "profile-persistence", "nested-cross-origin", "real-media-play-stop-ended", "chapter-once", "answer-fill-stale-rejection", "nested-task-click", "task-navigation-rerender", "computed-font-family", "hidden-task-frame", "quiz-active-no-replay", "quiz-current-no-reopen", "ueditor-blank-sync", "rich-blank-submit-readback", "atomic-question-containers", "original-option-layouts", "id-and-answer-cache", "async-pagination-no-duplicate", "full-paper-view", "image-ocr-binding", "font-ocr-fallback", "real-tesseract-chinese-and-image-options", "accessible-question-and-options", "title-priority", "nearby-mark-name", "local-save-once", "nested-option-label-dedup", "media-loading-buffer-error", "autoplay-blocked-play-button-click", "incomplete-answer-isolation", "overview-playback-persistence", "account-webview-one-to-one", "account-webview-hidden-preload", "account-webview-reuse-on-switch", "account-webview-profile-isolation", "account-webview-add-remove-sync", "account-webview-no-reload", "ocr-question-cleaning-parity", "ocr-option-aria-label-parity", "ocr-private-use-fallback", "course-page-vs-study-page", "course-task-point-completion-check", "course-flow-first-pending-task", "course-flow-finish-dialog", "course-flow-already-completed-dialog", "course-page-no-navigation", "account-autoplay-state-continuity", "video-popup-quiz-answer-close-resume", "broken-source-retry-skip-srcobject", "document-pdfjs-legacy-singlepage", "non-video-learning-goal-page-next", "pre-answered-preserve-and-throttle", "judge-kind-next-pagination-confirm", "font-external-markname-option-pua" }
             }, new JsonSerializerOptions { WriteIndented = true }));
         }
         catch (Exception error) { WriteFailure(root, phase, error); }
@@ -408,11 +409,18 @@ internal static partial class SmokeTest
         // 原脚本会到外层文档查找字体：题目本身可能没有 style。
         await NavigateAndRead(browser, BrowserPolicy.LocalStartUrl);
         await view.ExecuteScriptAsync("document.body.innerHTML = `<style>@font-face{font-family:font-cxsecret;src:url('/font-fixture.ttf')}</style><iframe src='/font-fixture.html'></iframe>`");
-        await Task.Delay(700, deadline.Token);
+        if (!await WaitForAsync(async () => await view.ExecuteScriptAsync(
+            "document.querySelector('iframe')?.contentDocument?.readyState === 'complete' && !!document.querySelector('iframe')?.contentDocument?.querySelector('style')") == "true",
+            TimeSpan.FromSeconds(10)))
+        {
+            var info = await view.ExecuteScriptAsync("(()=>{const f=document.querySelector('iframe');return {hasFrame:!!f,src:f?.src,href:f?.contentWindow?.location?.href,ready:f?.contentDocument?.readyState,hasStyle:!!f?.contentDocument?.querySelector('style'),hasAgent:!!f?.contentWindow?.__studyDesktop,bodyLen:f?.contentDocument?.body?.innerHTML?.length}})()");
+            throw new InvalidOperationException("字体子框架未加载完成：" + info);
+        }
         await view.ExecuteScriptAsync("document.querySelector('iframe').contentDocument.querySelector('style').remove()");
         await study.PrepareFontsAsync(deadline.Token);
+        var childFontResult = await view.ExecuteScriptAsync("document.querySelector('iframe').contentWindow.__studyDesktop.fontResult()");
         Require(await view.ExecuteScriptAsync("document.querySelector('iframe').contentWindow.__studyDesktop.fontResult().status") == "\"applied\"",
-            "题目框架没有使用外层文档定义的字体");
+            $"题目框架没有使用外层文档定义的字体：{childFontResult} / {study.FontDiagnostic}");
         await NavigateAndRead(browser, "https://study-desktop.local/font-fixture.html");
         var fontFrames = await study.ReadAsync(deadline.Token);
         Require(fontFrames.Single().Snapshot.Questions[0].Issue == "font", "未阻止未还原字体");
@@ -426,7 +434,8 @@ internal static partial class SmokeTest
         await view.ExecuteScriptAsync("window.__studyDesktop.applyFontMap(window.__studyDesktop.snapshot().documentId, {'19968':'你'})");
         var decoded = (await study.ReadAsync(deadline.Token)).Single().Snapshot.Questions[0];
         Require(decoded.Text == "你二" && decoded.Kind == "single" && decoded.Options.Length == 2, "字体回退或视觉可见选项识别失败");
-        Require(await view.ExecuteScriptAsync("document.querySelector('h3').textContent") == "\"一二\"", "字体还原意外改写了 DOM");
+        Require(await view.ExecuteScriptAsync("document.querySelector('h3').textContent") == "\"你二\"", "字体还原未按原脚本改写 DOM 文本");
+        Require(await view.ExecuteScriptAsync("!document.querySelector('h3').classList.contains('font-cxsecret')") == "true", "字体还原未移除 font-cxsecret 类");
         using var diagnostic = JsonDocument.Parse(await view.ExecuteScriptAsync("window.__studyDesktop.diagnostics()"));
         Require(diagnostic.RootElement.GetProperty("font").GetProperty("mappedCount").GetInt32() == 1, "字体诊断未记录映射数量");
         Require(diagnostic.RootElement.GetProperty("font").GetProperty("stage").GetString() == "mapped", "字体诊断阶段不正确");

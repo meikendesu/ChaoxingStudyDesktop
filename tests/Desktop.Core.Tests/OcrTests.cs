@@ -5,41 +5,38 @@ namespace Desktop.Core.Tests;
 
 public sealed class OcrTests
 {
-    private const string Header = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n";
     [Fact]
-    public void Tsv_preserves_lines_and_rejects_uncertain_or_empty_text()
+    public void Evaluator_normalizes_lines_and_follows_original_script_policy_without_confidence_gate()
     {
-        var result = OcrClient.ParseTsv(Header + "5\t1\t1\t1\t1\t1\t0\t0\t30\t20\t96.5\t学习\n5\t1\t1\t1\t2\t1\t0\t30\t30\t20\t90\t助手\n");
-        Assert.True(result.Usable);
-        Assert.Equal("学习\n助手", result.Text);
-        Assert.False(OcrClient.ParseTsv(Header + "5\t1\t1\t1\t1\t1\t0\t0\t30\t20\t12\t猜测\n").Usable);
-        Assert.False(OcrClient.ParseTsv(Header).Usable);
-        Assert.False(OcrClient.ParseTsv("garbage").Usable);
+        var normal = OcrTextEvaluator.Evaluate("  学习\r\n助手  ", 88.5);
+        Assert.True(normal.Usable);
+        Assert.Equal("学习\n助手", normal.Text);
+        Assert.Equal(88.5, normal.Confidence);
+
+        // 对齐原脚本：不因置信度低于 75%/35% 拦截非空识别文本。
+        var lowConfidence = OcrTextEvaluator.Evaluate("单选题 答案", 28);
+        Assert.True(lowConfidence.Usable);
+        Assert.Equal("单选题 答案", lowConfidence.Text);
     }
 
     [Fact]
-    public void Engine_configuration_is_reread_and_relative_to_env()
+    public void Evaluator_rejects_empty_private_use_or_oversized_text()
     {
-        var root = Path.Combine(Path.GetTempPath(), "ocr-env-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(root);
-        var env = Path.Combine(root, ".env");
-        try
-        {
-            File.WriteAllText(env, "CX_OCR_PATH=\"ocr engine/tesseract.exe\"\n");
-            Assert.Equal(Path.GetFullPath("ocr engine/tesseract.exe", root), OcrClient.ResolveExecutable(env));
-            File.WriteAllText(env, "CX_OCR_PATH=another/tesseract.exe\n");
-            Assert.Equal(Path.GetFullPath("another/tesseract.exe", root), OcrClient.ResolveExecutable(env));
-        }
-        finally { File.Delete(env); Directory.Delete(root); }
+        Assert.False(OcrTextEvaluator.Evaluate("", 95).Usable);
+        Assert.False(OcrTextEvaluator.Evaluate("   \r\n\t ", 95).Usable);
+        Assert.False(OcrTextEvaluator.Evaluate("包含私用区\uE001字符", 95).Usable);
+        Assert.False(OcrTextEvaluator.Evaluate(new string('甲', 12001), 95).Usable);
+        Assert.Equal(0, OcrTextEvaluator.Evaluate("正常", double.NaN).Confidence);
     }
 
     [Fact]
-    public async Task Missing_engine_and_cancelled_work_leave_no_image_files()
+    public void Mime_detector_identifies_common_image_headers()
     {
-        var root = Path.Combine(Path.GetTempPath(), "ocr-test-" + Guid.NewGuid().ToString("N"));
-        var client = new OcrClient(Path.Combine(root, "missing.exe"), root);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => client.RecognizeAsync([1, 2], CancellationToken.None));
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.RecognizeAsync([1, 2], new CancellationToken(true)));
-        Assert.False(Directory.Exists(root));
+        Assert.Equal("image/png", OcrTextEvaluator.DetectImageMime([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]));
+        Assert.Equal("image/jpeg", OcrTextEvaluator.DetectImageMime([0xFF, 0xD8, 0xFF, 0xE0]));
+        Assert.Equal("image/gif", OcrTextEvaluator.DetectImageMime([0x47, 0x49, 0x46, 0x38, 0x39, 0x61]));
+        Assert.Equal("image/webp", OcrTextEvaluator.DetectImageMime([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]));
+        Assert.Equal("image/bmp", OcrTextEvaluator.DetectImageMime([0x42, 0x4D, 0, 0]));
+        Assert.Equal("image/png", OcrTextEvaluator.DetectImageMime([1, 2, 3]));
     }
 }

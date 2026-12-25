@@ -1,86 +1,42 @@
-using System.Diagnostics;
-using System.Globalization;
-using System.Security.Cryptography;
-
 namespace Desktop.Core;
 
 public sealed record OcrResult(string Text, double Confidence, bool Usable);
 
-// 独立进程，不把模型密钥或浏览器 Cookie 交给 OCR；临时图片只在当前调用中存在。
-public sealed class OcrClient(string executable, string workRoot)
+// OCR 引擎抽象：默认由桌面端内置的 html2canvas + Tesseract.js（WebView2 离线宿主）实现，
+// 与原脚本保持一致，不依赖外部 tesseract.exe 或系统安装。
+public interface IOcrEngine
 {
-    private readonly Dictionary<string, OcrResult> cache = [];
-    public static string ResolveExecutable(string envPath)
+    Task<OcrResult> RecognizeAsync(byte[] image, CancellationToken cancellation);
+}
+
+public static class OcrTextEvaluator
+{
+    // 对齐原脚本 Solver.recognize / _ocrImage：
+    // 只要识别出非空文本且不包含未解混淆私用区字符，即可交给后续题目解析与 AI 求解，
+    // 不额外设置 75% / 35% 的置信度拦截门槛。
+    public static OcrResult Evaluate(string? rawText, double confidence)
     {
-        var configured = File.Exists(envPath) ? File.ReadLines(envPath).Select(line => line.Trim())
-            .LastOrDefault(line => line.StartsWith("CX_OCR_PATH=", StringComparison.Ordinal))?[12..].Trim().Trim('"', '\'') : null;
-        if (!string.IsNullOrWhiteSpace(configured))
-            return Path.GetFullPath(configured, Path.GetDirectoryName(Path.GetFullPath(envPath))!);
-        var candidates = new[] {
-            Path.Combine(AppContext.BaseDirectory, "ocr", "tesseract.exe"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Tesseract-OCR", "tesseract.exe"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Tesseract-OCR", "tesseract.exe")
-        }.Concat((Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
-            .Select(path => Path.Combine(path.Trim('"'), "tesseract.exe")));
-        return candidates.FirstOrDefault(File.Exists) ?? candidates.First();
+        var normalized = (rawText ?? "").Replace("\r\n", "\n").Replace('\r', '\n').Trim();
+        var safeConfidence = double.IsFinite(confidence) ? Math.Clamp(confidence, 0, 100) : 0;
+        var usable = normalized.Length > 0 &&
+            normalized.Length <= 12000 &&
+            !normalized.Any(c => c is >= '\uE000' and <= '\uF8FF');
+        return new OcrResult(usable ? normalized : "", safeConfidence, usable);
     }
 
-    public static OcrResult ParseTsv(string tsv)
+    public static string DetectImageMime(ReadOnlySpan<byte> image)
     {
-        var words = new List<(string Line, string Text, double Confidence)>();
-        foreach (var row in tsv.Split('\n').Skip(1))
-        {
-            var cells = row.TrimEnd('\r').Split('\t', 12);
-            if (cells.Length != 12 || cells[0] != "5" || string.IsNullOrWhiteSpace(cells[11])) continue;
-            if (!double.TryParse(cells[10], NumberStyles.Float, CultureInfo.InvariantCulture, out var confidence) || !double.IsFinite(confidence) || confidence < 0 || confidence > 100)
-                return new("", 0, false);
-            words.Add((string.Join(':', cells.Skip(1).Take(4)), cells[11].Trim(), confidence));
-        }
-        if (words.Count == 0) return new("", 0, false);
-        var text = string.Join('\n', words.GroupBy(word => word.Line).Select(line => string.Join(' ', line.Select(word => word.Text))));
-        var average = words.Sum(word => word.Confidence * word.Text.Length) / words.Sum(word => word.Text.Length);
-        return new(text, average, text.Length <= 12000 && average >= 75 && words.All(word => word.Confidence >= 35) && !text.Any(c => c is >= '\uE000' and <= '\uF8FF'));
-    }
-
-    public async Task<OcrResult> RecognizeAsync(byte[] image, CancellationToken cancellation)
-    {
-        cancellation.ThrowIfCancellationRequested();
-        if (!File.Exists(executable)) throw new InvalidOperationException("OCR 引擎未安装：请安装 Tesseract 及 chi_sim、eng 语言包，或在 .env 设置 CX_OCR_PATH。");
-        if (image.Length is 0 or > 8 * 1024 * 1024) throw new InvalidOperationException("OCR 图片大小不支持。");
-        var hash = Convert.ToHexString(SHA256.HashData(image));
-        if (cache.TryGetValue(hash, out var cached)) return cached;
-        var directory = Path.Combine(Path.GetFullPath(workRoot), Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(directory);
-        var input = Path.Combine(directory, "input.png");
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-        deadline.CancelAfter(TimeSpan.FromSeconds(25));
-        using var process = new Process();
-        try
-        {
-            await File.WriteAllBytesAsync(input, image, deadline.Token);
-            process.StartInfo = new(executable) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
-                StandardOutputEncoding = System.Text.Encoding.UTF8, StandardErrorEncoding = System.Text.Encoding.UTF8, WorkingDirectory = directory };
-            foreach (var argument in new[] { input, "stdout", "--tessdata-dir", Path.Combine(Path.GetDirectoryName(executable)!, "tessdata"), "-l", "chi_sim+eng", "--oem", "1", "--psm", "6", "tsv" })
-                process.StartInfo.ArgumentList.Add(argument);
-            // 子进程不继承模型环境密钥；图片只通过本地文件路径传递。
-            foreach (var key in process.StartInfo.Environment.Keys.Where(key => key.StartsWith("CX_AI_", StringComparison.OrdinalIgnoreCase)).ToArray())
-                process.StartInfo.Environment.Remove(key);
-            process.Start();
-            var output = process.StandardOutput.ReadToEndAsync(deadline.Token);
-            var error = process.StandardError.ReadToEndAsync(deadline.Token);
-            try { await process.WaitForExitAsync(deadline.Token); }
-            catch (OperationCanceledException) { if (!process.HasExited) process.Kill(entireProcessTree: true); await process.WaitForExitAsync(CancellationToken.None); throw; }
-            var tsv = await output;
-            await error; // 不将可能含本地路径或课程文本的引擎输出写进日志。
-            if (process.ExitCode != 0) throw new InvalidOperationException("OCR 引擎运行失败，请检查中文和英文语言包。");
-            var result = tsv.Length <= 1024 * 1024 ? ParseTsv(tsv) : new("", 0, false);
-            if (result.Usable) { if (cache.Count >= 128) cache.Clear(); cache[hash] = result; }
-            return result;
-        }
-        finally
-        {
-            if (File.Exists(input)) File.Delete(input);
-            if (Directory.Exists(directory) && !Directory.EnumerateFileSystemEntries(directory).Any()) Directory.Delete(directory);
-        }
+        if (image.Length >= 8 && image[0] == 0x89 && image[1] == 0x50 && image[2] == 0x4E && image[3] == 0x47)
+            return "image/png";
+        if (image.Length >= 3 && image[0] == 0xFF && image[1] == 0xD8 && image[2] == 0xFF)
+            return "image/jpeg";
+        if (image.Length >= 6 && image[0] == 0x47 && image[1] == 0x49 && image[2] == 0x46 && image[3] == 0x38)
+            return "image/gif";
+        if (image.Length >= 12 && image[0] == 0x52 && image[1] == 0x49 && image[2] == 0x46 && image[3] == 0x46 &&
+            image[8] == 0x57 && image[9] == 0x45 && image[10] == 0x42 && image[11] == 0x50)
+            return "image/webp";
+        if (image.Length >= 2 && image[0] == 0x42 && image[1] == 0x4D)
+            return "image/bmp";
+        return "image/png";
     }
 }

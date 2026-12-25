@@ -113,8 +113,15 @@ public partial class MainWindow
         nextAutoAnswerAt = DateTime.MinValue;
         StudyStatusText.Text = "正在发现视频与章节";
         var frames = await study.ReadAsync(token);
-        foreach (var frame in frames.Where(f => f.Snapshot.MediaTabCount > 0))
-            await study.CommandAsync(frame, "startVideos", token);
+        // 真实课程页可能将文档/测验任务点排在视频标签之前（例如「1教学内容」PDF + 「2预习视频」）；
+        // 若当前页已存在未完成文档或待答题目，先按序完成当前任务点，再由轮询自然切换到后续视频标签，避免跳过前置任务。
+        var hasPendingFrontTask = frames.Any(f =>
+            (f.Snapshot.DocumentCount > 0 && !f.Snapshot.DocumentComplete) || f.Snapshot.Questions.Length > 0);
+        if (!hasPendingFrontTask)
+        {
+            foreach (var frame in frames.Where(f => f.Snapshot.MediaTabCount > 0))
+                await study.CommandAsync(frame, "startVideos", token);
+        }
         if (smokePhase is null) ActiveView.Focus();
     }
 }

@@ -11,10 +11,64 @@ public sealed record StudyFrame(CoreWebView2Frame? Frame, FrameStudySnapshot Sna
 // 原生端直接调用各 frame 的小型代理，不通过网页消息接收任意命令。
 public sealed partial class StudyBrowser : IDisposable
 {
+    private static readonly Lazy<string> AgentScript = new(() =>
+        File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Assets", "study-agent.js")));
+    private static readonly Lazy<string> FontParserInjector = new(() =>
+    {
+        var folder = Path.Combine(AppContext.BaseDirectory, "Assets", "vendor");
+        return "if (!window.__studyFontParser) { (()=>{" + File.ReadAllText(Path.Combine(folder, "Typr.min.js")) + "\n" +
+            File.ReadAllText(Path.Combine(folder, "Typr.U.min.js")) + "\nwindow.__studyFontParser=Typr;})(); }\n";
+    });
+    private static readonly Lazy<IReadOnlyDictionary<string, int>> FontGlyphTable = new(() =>
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "Assets", "vendor", "Table.json");
+        using var tableJson = JsonDocument.Parse(File.ReadAllText(path));
+        var map = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var p in tableJson.RootElement.EnumerateObject())
+        {
+            if (p.Name.Length == 8 && IsLowerHex8(p.Name) && p.Value.ValueKind == JsonValueKind.Number && p.Value.TryGetInt32(out var code))
+                map[p.Name] = code;
+        }
+        return map;
+    });
+    private static bool IsLowerHex8(string s)
+    {
+        for (var i = 0; i < 8; i++)
+        {
+            var c = s[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+        }
+        return true;
+    }
+
+    private sealed class TrackedFrame(
+        uint id,
+        CoreWebView2Frame frame,
+        uint? parentId,
+        EventHandler<CoreWebView2FrameCreatedEventArgs> onCreated,
+        EventHandler<object> onDestroyed,
+        EventHandler<CoreWebView2NavigationStartingEventArgs> onNavigating,
+        EventHandler<CoreWebView2NavigationCompletedEventArgs> onCompleted)
+    {
+        public uint Id { get; } = id;
+        public CoreWebView2Frame Frame { get; } = frame;
+        public uint? ParentId { get; } = parentId;
+        public EventHandler<CoreWebView2FrameCreatedEventArgs> OnCreated { get; } = onCreated;
+        public EventHandler<object> OnDestroyed { get; } = onDestroyed;
+        public EventHandler<CoreWebView2NavigationStartingEventArgs> OnNavigating { get; } = onNavigating;
+        public EventHandler<CoreWebView2NavigationCompletedEventArgs> OnCompleted { get; } = onCompleted;
+    }
+
     private readonly CoreWebView2 core;
     private readonly BrowserHost host;
-    private readonly HashSet<CoreWebView2Frame> frames = [];
-    private readonly Dictionary<CoreWebView2Frame, CoreWebView2Frame?> parents = [];
+    // 以值类型 uint FrameId 索引全部子帧，避免 WebView2 COM 包装对象在回调中的引用不等问题。
+    private readonly Dictionary<uint, TrackedFrame> frames = [];
+    // 记录经单次兜底注入后仍不属于学习域（如 about:blank/辅助 iframe）的子帧，避免每 2 秒重复下发整份 103 KB 代理脚本；
+    // 正在导航中的子帧记入 navigatingFrames，导航完成前不写入 ineligibleFrames，导航开始/完成后立即恢复识别。
+    private readonly HashSet<uint> ineligibleFrames = [];
+    private readonly HashSet<uint> navigatingFrames = [];
+    private int capturingOcrSnapshots;
+    private string lastRevisionSource = "";
     private readonly string script;
     private string configurationScript = "";
     // 学习代理已由 AddScriptToExecuteOnDocumentCreatedAsync 注入所有文档（含 iframe）；
@@ -26,6 +80,7 @@ public sealed partial class StudyBrowser : IDisposable
     private bool disposed;
     private bool playbackProtected;
     private readonly HttpClient fontHttp = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false }) { Timeout = TimeSpan.FromSeconds(15) };
+    public bool CollectDiagnostics { get; set; }
     public string FontDiagnostic { get; private set; } = "尚未解析";
     public event Action? ContextChanged;
     public long Revision => revision;
@@ -37,10 +92,10 @@ public sealed partial class StudyBrowser : IDisposable
     {
         this.core = core;
         this.host = host;
-        script = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Assets", "study-agent.js"));
+        script = AgentScript.Value;
         RebuildPrefixes();
-        core.FrameCreated += FrameCreated;
-        core.NavigationStarting += Navigating;
+        core.FrameCreated += CoreFrameCreated;
+        core.NavigationStarting += CoreNavigating;
     }
 
     private void RebuildPrefixes()
@@ -50,32 +105,67 @@ public sealed partial class StudyBrowser : IDisposable
     }
 
     public Task<string> InstallAsync() => core.AddScriptToExecuteOnDocumentCreatedAsync(script);
-    private void Navigating(object? sender, CoreWebView2NavigationStartingEventArgs args)
-    { revision++; ContextChanged?.Invoke(); }
+    private void CoreNavigating(object? sender, CoreWebView2NavigationStartingEventArgs args)
+    {
+        ineligibleFrames.Clear();
+        navigatingFrames.Clear();
+        lastRevisionSource = "nav:CoreWebView2";
+        revision++;
+        ContextChanged?.Invoke();
+    }
 
-    private void FrameCreated(object? sender, CoreWebView2FrameCreatedEventArgs args)
+    private void CoreFrameCreated(object? sender, CoreWebView2FrameCreatedEventArgs args)
+        => TrackFrame(args.Frame, parentId: null);
+
+    private void TrackFrame(CoreWebView2Frame frame, uint? parentId)
     {
-        if (!frames.Add(args.Frame)) return;
-        parents[args.Frame] = sender as CoreWebView2Frame;
-        args.Frame.FrameCreated += FrameCreated;
-        args.Frame.Destroyed += FrameDestroyed;
-        args.Frame.NavigationStarting += Navigating;
+        // html2canvas 截图时会临时向 DOM 插入并销毁无名 iframe；不订阅其事件，避免误触发 revision 变化和答案失效。
+        if (capturingOcrSnapshots > 0 && string.IsNullOrEmpty(frame.Name)) return;
+        var id = frame.FrameId;
+        if (frames.ContainsKey(id)) return;
+
+        EventHandler<CoreWebView2FrameCreatedEventArgs> onCreated = (_, childArgs) => TrackFrame(childArgs.Frame, id);
+        EventHandler<object> onDestroyed = (_, _) =>
+        {
+            frames.Remove(id);
+            ineligibleFrames.Remove(id);
+            navigatingFrames.Remove(id);
+            lastRevisionSource = $"destroyed:frame:{id}";
+            revision++;
+            ContextChanged?.Invoke();
+        };
+        EventHandler<CoreWebView2NavigationStartingEventArgs> onNavigating = (_, _) =>
+        {
+            ineligibleFrames.Remove(id);
+            navigatingFrames.Add(id);
+            lastRevisionSource = $"nav:frame:{id}";
+            revision++;
+            ContextChanged?.Invoke();
+        };
+        EventHandler<CoreWebView2NavigationCompletedEventArgs> onCompleted = (_, _) =>
+        {
+            navigatingFrames.Remove(id);
+            ineligibleFrames.Remove(id);
+        };
+
+        frames[id] = new TrackedFrame(id, frame, parentId, onCreated, onDestroyed, onNavigating, onCompleted);
+        frame.FrameCreated += onCreated;
+        frame.Destroyed += onDestroyed;
+        frame.NavigationStarting += onNavigating;
+        frame.NavigationCompleted += onCompleted;
     }
-    private void FrameDestroyed(object? sender, object args)
+
+    private void Detach(TrackedFrame tracked)
     {
-        // Destroyed 回调中 COM frame 已失效，不能再访问其事件接口。
-        if (sender is CoreWebView2Frame frame) { frames.Remove(frame); parents.Remove(frame); }
-        revision++; ContextChanged?.Invoke();
-    }
-    private void Detach(CoreWebView2Frame frame)
-    {
-        parents.Remove(frame);
+        frames.Remove(tracked.Id);
+        ineligibleFrames.Remove(tracked.Id);
+        navigatingFrames.Remove(tracked.Id);
         // 嵌套 frame 的 Destroyed 通知可能晚于顶层导航完成；先检查存活状态。
-        if (frame.IsDestroyed() != 0) { frames.Remove(frame); return; }
-        frame.FrameCreated -= FrameCreated;
-        frame.Destroyed -= FrameDestroyed;
-        frame.NavigationStarting -= Navigating;
-        frames.Remove(frame);
+        if (tracked.Frame.IsDestroyed() != 0) return;
+        tracked.Frame.FrameCreated -= tracked.OnCreated;
+        tracked.Frame.Destroyed -= tracked.OnDestroyed;
+        tracked.Frame.NavigationStarting -= tracked.OnNavigating;
+        tracked.Frame.NavigationCompleted -= tracked.OnCompleted;
     }
     // 仅用于离线性能基线计数，不参与任何业务判定。
     public long ExecuteCalls { get; private set; }
@@ -105,10 +195,15 @@ public sealed partial class StudyBrowser : IDisposable
         var result = new List<StudyFrame>();
         var diagnostics = new List<string>();
         if (disposed || !BrowserPolicy.IsAllowed(core.Source)) return result;
-        foreach (var frame in new CoreWebView2Frame?[] { null }.Concat(frames.Cast<CoreWebView2Frame?>().ToArray()))
+        foreach (var entry in new TrackedFrame?[] { null }.Concat(frames.Values.ToArray()))
         {
             cancellation.ThrowIfCancellationRequested();
-            if (frame is not null && frame.IsDestroyed() != 0) { frames.Remove(frame); continue; }
+            var frame = entry?.Frame;
+            if (entry is not null)
+            {
+                if (frame!.IsDestroyed() != 0) { frames.Remove(entry.Id); ineligibleFrames.Remove(entry.Id); navigatingFrames.Remove(entry.Id); continue; }
+                if (ineligibleFrames.Contains(entry.Id) || navigatingFrames.Contains(entry.Id)) continue;
+            }
             try
             {
                 const string snapshotExpression = "window.__studyDesktop?.snapshot() ?? null";
@@ -117,17 +212,25 @@ public sealed partial class StudyBrowser : IDisposable
                 {
                     await ReinstallAsync(frame).WaitAsync(TimeSpan.FromSeconds(5), cancellation);
                     raw = await Execute(frame, snapshotExpression).WaitAsync(TimeSpan.FromSeconds(5), cancellation);
+                    if (entry is not null && raw is "null" or "undefined")
+                    {
+                        if (!navigatingFrames.Contains(entry.Id)) ineligibleFrames.Add(entry.Id);
+                        continue;
+                    }
                 }
                 if (revision != version) throw new OperationCanceledException();
                 if (raw.Length > 4 * 1024 * 1024)
                     raw = await Execute(frame, "(()=>{const s=window.__studyDesktop?.snapshot();if(s){s.questions=[];s.questionOverflow=true;}return s??null})()").WaitAsync(TimeSpan.FromSeconds(5), cancellation);
                 var snapshot = JsonSerializer.Deserialize<FrameStudySnapshot>(raw, json);
-                if (snapshot?.Questions.Length > 0)
-                    diagnostics.Add(await Execute(frame, "window.__studyDesktop?.diagnostics() ?? null").WaitAsync(TimeSpan.FromSeconds(3), cancellation));
-                if (snapshot is null || (snapshot.MediaCount == 0 && snapshot.Questions.Length == 0 && snapshot.Total == 0))
+                if (CollectDiagnostics)
                 {
-                    // 仅结构信息：不读取表单值、文本、Cookie、存储或 URL 查询参数。
-                    diagnostics.Add(await Execute(frame, "JSON.stringify({host:location.hostname,path:location.pathname,ready:document.readyState,videos:document.querySelectorAll('video').length,audios:document.querySelectorAll('audio').length,iframes:document.querySelectorAll('iframe').length,classes:[...new Set([...document.querySelectorAll('[class]')].flatMap(e=>[...e.classList]).filter(c=>/chapter|catalog|course|video|ques|task|study/i.test(c)))].slice(0,60)})").WaitAsync(TimeSpan.FromSeconds(3), cancellation));
+                    if (snapshot?.Questions.Length > 0)
+                        diagnostics.Add(await Execute(frame, "window.__studyDesktop?.diagnostics() ?? null").WaitAsync(TimeSpan.FromSeconds(3), cancellation));
+                    if (snapshot is null || (snapshot.MediaCount == 0 && snapshot.Questions.Length == 0 && snapshot.Total == 0))
+                    {
+                        // 仅结构信息：不读取表单值、文本、Cookie、存储或 URL 查询参数。
+                        diagnostics.Add(await Execute(frame, "JSON.stringify({host:location.hostname,path:location.pathname,ready:document.readyState,videos:document.querySelectorAll('video').length,audios:document.querySelectorAll('audio').length,iframes:document.querySelectorAll('iframe').length,classes:[...new Set([...document.querySelectorAll('[class]')].flatMap(e=>[...e.classList]).filter(c=>/chapter|catalog|course|video|ques|task|study/i.test(c)))].slice(0,60)})").WaitAsync(TimeSpan.FromSeconds(3), cancellation));
+                    }
                 }
                 if (snapshot is not null && BrowserPolicy.IsAllowed(snapshot.Url) && snapshot.DocumentId.Length > 0)
                     result.Add(new(frame, snapshot));
@@ -138,7 +241,7 @@ public sealed partial class StudyBrowser : IDisposable
         Diagnostics = diagnostics.ToArray();
         MediaDiagnostics = result.Where(f => f.Snapshot.MediaCount > 0).Select(f => (object)new
         {
-            f.Snapshot.VideoCount, f.Snapshot.VideoFinished, f.Snapshot.AudioCount, f.Snapshot.AudioFinished, f.Snapshot.MediaPaused,
+            f.Snapshot.VideoCount, f.Snapshot.VideoFinished, f.Snapshot.VideoUnavailable, f.Snapshot.AudioCount, f.Snapshot.AudioFinished, f.Snapshot.AudioUnavailable, f.Snapshot.MediaPaused,
             f.Snapshot.Position, f.Snapshot.Duration, f.Snapshot.MediaStatus,
             f.Snapshot.PlaybackRate, f.Snapshot.AdvanceAtPercent, f.Snapshot.MediaEvents
         }).ToArray();
@@ -153,10 +256,15 @@ public sealed partial class StudyBrowser : IDisposable
     {
         var result = new List<CourseOverview>();
         if (disposed || !BrowserPolicy.IsAllowed(core.Source)) return result;
-        foreach (var frame in new CoreWebView2Frame?[] { null }.Concat(frames.Cast<CoreWebView2Frame?>().ToArray()))
+        foreach (var entry in new TrackedFrame?[] { null }.Concat(frames.Values.ToArray()))
         {
             cancellation.ThrowIfCancellationRequested();
-            if (frame is not null && frame.IsDestroyed() != 0) { frames.Remove(frame); continue; }
+            var frame = entry?.Frame;
+            if (entry is not null)
+            {
+                if (frame!.IsDestroyed() != 0) { frames.Remove(entry.Id); ineligibleFrames.Remove(entry.Id); navigatingFrames.Remove(entry.Id); continue; }
+                if (ineligibleFrames.Contains(entry.Id) || navigatingFrames.Contains(entry.Id)) continue;
+            }
             try
             {
                 var raw = await Execute(frame, "window.__studyDesktop?.courseOverview() ?? null").WaitAsync(TimeSpan.FromSeconds(5), cancellation);
@@ -164,6 +272,11 @@ public sealed partial class StudyBrowser : IDisposable
                 {
                     await ReinstallAsync(frame).WaitAsync(TimeSpan.FromSeconds(5), cancellation);
                     raw = await Execute(frame, "window.__studyDesktop?.courseOverview() ?? null").WaitAsync(TimeSpan.FromSeconds(5), cancellation);
+                    if (entry is not null && raw is "null" or "undefined")
+                    {
+                        if (!navigatingFrames.Contains(entry.Id)) ineligibleFrames.Add(entry.Id);
+                        continue;
+                    }
                 }
                 if (raw.Length > 2 * 1024 * 1024) continue;
                 var overview = JsonSerializer.Deserialize<CourseOverview>(raw, json);
@@ -184,7 +297,7 @@ public sealed partial class StudyBrowser : IDisposable
         cancellation.ThrowIfCancellationRequested();
         if (disposed || !BrowserPolicy.IsAllowed(core.Source)) throw new OperationCanceledException();
         var id = JsonSerializer.Serialize(documentId, json);
-        foreach (var frame in new CoreWebView2Frame?[] { null }.Concat(frames.Cast<CoreWebView2Frame?>().ToArray()))
+        foreach (var frame in new CoreWebView2Frame?[] { null }.Concat(frames.Values.Select(t => (CoreWebView2Frame?)t.Frame).ToArray()))
         {
             if (frame is not null && frame.IsDestroyed() != 0) continue;
             try
@@ -201,10 +314,11 @@ public sealed partial class StudyBrowser : IDisposable
     public async Task<string[]> DumpPageAsync(CancellationToken cancellation)
     {
         var result = new List<string>();
-        foreach (var frame in new CoreWebView2Frame?[] { null }.Concat(frames.Cast<CoreWebView2Frame?>().ToArray()))
+        foreach (var entry in new TrackedFrame?[] { null }.Concat(frames.Values.ToArray()))
         {
             cancellation.ThrowIfCancellationRequested();
-            if (frame is not null && frame.IsDestroyed() != 0) { frames.Remove(frame); continue; }
+            var frame = entry?.Frame;
+            if (entry is not null && frame!.IsDestroyed() != 0) { frames.Remove(entry.Id); continue; }
             try
             {
                 var raw = await Execute(frame, "window.__studyDesktop?.dumpTabs() ?? null").WaitAsync(TimeSpan.FromSeconds(5), cancellation);
@@ -217,16 +331,16 @@ public sealed partial class StudyBrowser : IDisposable
 
     public async Task<string> CommandAsync(StudyFrame frame, string action, CancellationToken cancellation)
     {
-        if (action is not ("play" or "startVideos" or "advance" or "advanceTaskPoint" or "advanceDocument" or "prepareQuestionView" or "submit" or "stop")) throw new ArgumentException("未知操作。", nameof(action));
+        if (action is not ("play" or "resumeMedia" or "closePopupQuiz" or "continuePopupQuiz" or "startVideos" or "advance" or "advanceNext" or "advancePageNext" or "advanceTaskPoint" or "advanceDocument" or "prepareQuestionView" or "submit" or "stop")) throw new ArgumentException("未知操作。", nameof(action));
         cancellation.ThrowIfCancellationRequested();
         if (disposed || !BrowserPolicy.IsAllowed(core.Source)) throw new OperationCanceledException();
         if (frame.Frame is not null && frame.Frame.IsDestroyed() != 0) return "null";
         var id = JsonSerializer.Serialize(frame.Snapshot.DocumentId);
-        if (action is "play" or "startVideos" && !playbackProtected)
+        if (action is "play" or "resumeMedia" or "startVideos" && !playbackProtected)
         {
             // 外层页面也可能监听离开事件并暂停子框架，启动时一起启用保护。
             playbackProtected = true;
-            foreach (var target in new CoreWebView2Frame?[] { null }.Concat(frames.Cast<CoreWebView2Frame?>().ToArray()))
+            foreach (var target in new CoreWebView2Frame?[] { null }.Concat(frames.Values.Select(t => (CoreWebView2Frame?)t.Frame).ToArray()))
             {
                 cancellation.ThrowIfCancellationRequested();
                 try { if (target is null || target.IsDestroyed() == 0) await Execute(target, "true").WaitAsync(TimeSpan.FromSeconds(2), cancellation); }
@@ -281,7 +395,8 @@ public sealed partial class StudyBrowser : IDisposable
                     await Execute(current, $"window.__studyDesktop?.beginSubmissionConfirmation({scopeId})").WaitAsync(TimeSpan.FromSeconds(2), cancellation);
                 }
                 if (current is null) break;
-                current = parents.GetValueOrDefault(current);
+                var parentId = frames.TryGetValue(current.FrameId, out var tracked) ? tracked.ParentId : null;
+                current = parentId is { } pid && frames.TryGetValue(pid, out var parentTracked) ? parentTracked.Frame : null;
             }
             cancellation.ThrowIfCancellationRequested();
             if (version != revision) return false;
@@ -326,13 +441,8 @@ public sealed partial class StudyBrowser : IDisposable
     {
         var candidates = await ReadAsync(cancellation);
         if (!candidates.Any(f => f.Snapshot.Questions.Any(q => q.Issue == "font"))) return;
-        var folder = Path.Combine(AppContext.BaseDirectory, "Assets", "vendor");
-        var parser = "if (!window.__studyFontParser) { (()=>{" + File.ReadAllText(Path.Combine(folder, "Typr.min.js")) + "\n" +
-            File.ReadAllText(Path.Combine(folder, "Typr.U.min.js")) + "\nwindow.__studyFontParser=Typr;})(); }\n";
-        using var tableJson = JsonDocument.Parse(File.ReadAllText(Path.Combine(folder, "Table.json")));
-        var table = tableJson.RootElement.EnumerateObject()
-            .Where(p => System.Text.RegularExpressions.Regex.IsMatch(p.Name, "^[0-9a-f]{8}$") && p.Value.ValueKind == JsonValueKind.Number && p.Value.TryGetInt32(out _))
-            .ToDictionary(p => p.Name, p => p.Value.GetInt32());
+        var parser = FontParserInjector.Value;
+        var table = FontGlyphTable.Value;
         var version = revision;
         foreach (var frame in candidates.Where(f => f.Snapshot.Questions.Any(q => q.Issue == "font")))
         {
@@ -349,7 +459,7 @@ public sealed partial class StudyBrowser : IDisposable
                 var status = result.RootElement.GetProperty("status").GetString();
                 if (status == "loading") continue;
                 if (status == "failed" && result.RootElement.TryGetProperty("url", out var source) &&
-                    Uri.TryCreate(source.GetString(), UriKind.Absolute, out var fontUri) && FontFileClient.IsAllowed(fontUri))
+                    FontFileClient.TryNormalizeAllowed(source.GetString() ?? "", out var fontUri))
                 {
                     try
                     {
@@ -381,7 +491,7 @@ public sealed partial class StudyBrowser : IDisposable
         var config = JsonSerializer.Serialize(new { advanceAtPercent = settings.AdvanceAtPercent, playbackRate = settings.PlaybackRate }, json);
         configurationScript = $"window.__studyDesktop?.configure({config});";
         RebuildPrefixes();
-        foreach (var frame in new CoreWebView2Frame?[] { null }.Concat(frames.Cast<CoreWebView2Frame?>().ToArray()))
+        foreach (var frame in new CoreWebView2Frame?[] { null }.Concat(frames.Values.Select(t => (CoreWebView2Frame?)t.Frame).ToArray()))
             try { if (frame is null || frame.IsDestroyed() == 0) await Execute(frame, "true").WaitAsync(TimeSpan.FromSeconds(2)); }
             catch (Exception error) when (error is InvalidOperationException or System.Runtime.InteropServices.COMException or TimeoutException) { }
     }
@@ -390,17 +500,20 @@ public sealed partial class StudyBrowser : IDisposable
     {
         if (disposed) return;
         playbackProtected = false;
-        foreach (var frame in new CoreWebView2Frame?[] { null }.Concat(frames.Cast<CoreWebView2Frame?>().ToArray()))
+        foreach (var frame in new CoreWebView2Frame?[] { null }.Concat(frames.Values.Select(t => (CoreWebView2Frame?)t.Frame).ToArray()))
             try { if (frame is null || frame.IsDestroyed() == 0) await Execute(frame, "window.__studyDesktop?.stop()").WaitAsync(TimeSpan.FromSeconds(2)); }
             catch (Exception error) when (error is InvalidOperationException or System.Runtime.InteropServices.COMException or TimeoutException) { }
     }
 
     public void Dispose()
     {
+        if (disposed) return;
         disposed = true;
         fontHttp.Dispose();
-        core.FrameCreated -= FrameCreated;
-        core.NavigationStarting -= Navigating;
-        foreach (var frame in frames.ToArray()) Detach(frame);
+        core.FrameCreated -= CoreFrameCreated;
+        core.NavigationStarting -= CoreNavigating;
+        foreach (var entry in frames.Values.ToArray()) Detach(entry);
+        ineligibleFrames.Clear();
+        navigatingFrames.Clear();
     }
 }

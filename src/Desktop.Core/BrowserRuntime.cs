@@ -21,23 +21,33 @@ public static class BrowserRuntime
         var identity = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(manifestText)));
         var destination = Path.GetFullPath(Path.Combine(cacheDirectory, identity));
         // 在写入之前校验全部路径，拒绝清单越界。
+        var directories = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { destination };
         foreach (var file in manifest.Files)
         {
             ValidatePath(source, file.Path);
-            ValidatePath(destination, file.Path);
-        }
-        Directory.CreateDirectory(destination);
-        GrantRuntimeReadAccess(destination);
-        foreach (var file in manifest.Files)
-        {
             var target = ValidatePath(destination, file.Path);
-            if (File.Exists(target) && HasHash(target, file.SHA256)) continue;
-            var original = ValidatePath(source, file.Path);
-            if (!HasHash(original, file.SHA256)) throw new InvalidDataException("内置 WebView2 文件校验失败，请重新解压完整部署包。");
-            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            // 复制后继承本机目录权限，不沿用部署目录的受限权限。
-            File.Copy(original, target, overwrite: true);
-            if (!HasHash(target, file.SHA256)) throw new IOException("WebView2 缓存复制未通过校验。");
+            var parent = Path.GetDirectoryName(target);
+            if (!string.IsNullOrEmpty(parent)) directories.Add(parent);
+        }
+        foreach (var dir in directories) Directory.CreateDirectory(dir);
+        GrantRuntimeReadAccess(destination);
+        // 多核并行执行完整 SHA-256 校验与按需修复，保持同等防篡改校验强度并显著降低冷/热启动耗时。
+        try
+        {
+            Parallel.ForEach(manifest.Files, new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 2, 8) }, file =>
+            {
+                var target = ValidatePath(destination, file.Path);
+                if (File.Exists(target) && HasHash(target, file.SHA256)) return;
+                var original = ValidatePath(source, file.Path);
+                if (!HasHash(original, file.SHA256)) throw new InvalidDataException("内置 WebView2 文件校验失败，请重新解压完整部署包。");
+                // 复制后继承本机目录权限，不沿用部署目录的受限权限。
+                File.Copy(original, target, overwrite: true);
+                if (!HasHash(target, file.SHA256)) throw new IOException("WebView2 缓存复制未通过校验。");
+            });
+        }
+        catch (AggregateException error) when (error.InnerExceptions.Count > 0)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error.InnerExceptions[0]).Throw();
         }
         var cachedManifest = Path.Combine(destination, "runtime-manifest.json");
         if (!File.Exists(cachedManifest) || File.ReadAllText(cachedManifest) != manifestText)
@@ -47,7 +57,7 @@ public static class BrowserRuntime
 
     private static bool HasHash(string path, string expected)
     {
-        using var stream = File.OpenRead(path);
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 131072, FileOptions.SequentialScan);
         return Convert.ToHexString(SHA256.HashData(stream)).Equals(expected, StringComparison.OrdinalIgnoreCase);
     }
 

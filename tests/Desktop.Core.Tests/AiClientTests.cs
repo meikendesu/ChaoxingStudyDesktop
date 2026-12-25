@@ -153,4 +153,24 @@ public sealed class AiClientTests
         cancellation.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request);
     }
+
+    [Fact]
+    public async Task Judge_question_kind_is_sent_explicitly_to_model()
+    {
+        using var handler = new Handler(async (request, token) =>
+        {
+            var body = await request.Content!.ReadAsStringAsync(token);
+            using var parsed = JsonDocument.Parse(body);
+            var system = parsed.RootElement.GetProperty("messages")[0].GetProperty("content").GetString()!;
+            Assert.Contains("judge", system);
+            using var payload = JsonDocument.Parse(parsed.RootElement.GetProperty("messages")[1].GetProperty("content").GetString()!);
+            Assert.Equal("judge", payload.RootElement.GetProperty("Kind").GetString());
+            return new(HttpStatusCode.OK)
+            { Content = new StringContent("{\"choices\":[{\"message\":{\"content\":\"{\\\"choices\\\":[0],\\\"blanks\\\":[]}\"}}]}") };
+        });
+        using var http = new HttpClient(handler);
+        var judge = new StudyQuestion("j1", "judge", "地球围绕太阳转", ["正确", "错误"], 0);
+        var answer = await new AiClient(http).AskAsync(Config, judge, CancellationToken.None);
+        Assert.Equal([0], answer.Choices);
+    }
 }

@@ -15,7 +15,16 @@ public sealed class CompletionTracker
         => course.Length > 0 && total > 0 && completed == total && refreshed.Add(course);
 }
 
-public sealed record StudyQuestion(string Id, string Kind, string Text, string[] Options, int BlankCount, string Issue = "");
+public sealed record StudyQuestion(
+    string Id,
+    string Kind,
+    string Text,
+    string[] Options,
+    int BlankCount,
+    string Issue = "",
+    bool PreAnswered = false,
+    int[]? ExistingChoices = null,
+    string[]? ExistingBlanks = null);
 // 仅包含程序生成的校验原因，不携带模型原文；明确无法确定时不强制补答案。
 public sealed class AiAnswerFormatException(string message, bool canRepair = true, Exception? inner = null) : FormatException(message, inner)
 {
@@ -52,10 +61,10 @@ public sealed record AiAnswer(int[] Choices, string[] Blanks)
                     throw new AiAnswerFormatException($"填空数量不匹配：需要 {question.BlankCount} 空，收到 {blanks.Length} 空。");
                 if (blanks.Any(string.IsNullOrWhiteSpace)) throw new AiAnswerFormatException("填空答案中存在空白项。");
             }
-            else if (question.Kind is not ("single" or "multiple") || blanks.Length != 0 || choices.Length == 0 ||
+            else if (question.Kind is not ("single" or "judge" or "multiple") || blanks.Length != 0 || choices.Length == 0 ||
                 choices.Distinct().Count() != choices.Length || choices.Any(x => x < 0 || x >= question.Options.Length) ||
-                (question.Kind == "single" && choices.Length != 1))
-                throw new AiAnswerFormatException($"选项格式不符：{(question.Kind == "single" ? "单选/判断需要恰好 1 个索引；" : "")}索引范围 0–{question.Options.Length - 1}，不可重复，blanks 必须为空数组。");
+                (question.Kind is "single" or "judge" && choices.Length != 1))
+                throw new AiAnswerFormatException($"选项格式不符：{(question.Kind is "single" or "judge" ? "单选/判断需要恰好 1 个索引；" : "")}索引范围 0–{question.Options.Length - 1}，不可重复，blanks 必须为空数组。");
             return new(choices, blanks);
         }
         catch (Exception error) when (error is not AiAnswerFormatException && error is (JsonException or InvalidOperationException or OverflowException or FormatException))
@@ -74,16 +83,26 @@ public sealed class FrameStudySnapshot
     public int VideoCount { get; set; }
     public int VideoEnded { get; set; }
     public int VideoFinished { get; set; }
+    public int VideoUnavailable { get; set; }
     public int TaskPointCount { get; set; }
     public int VideoTabCount { get; set; }
     public int AudioCount { get; set; }
     public int AudioEnded { get; set; }
     public int AudioFinished { get; set; }
+    public int AudioUnavailable { get; set; }
     public int AudioTabCount { get; set; }
     // 播放和推进共用媒体队列；保留原视频统计字段的含义。
     public int MediaCount => VideoCount + AudioCount;
     public int MediaFinished => VideoFinished + AudioFinished;
+    public int MediaUnavailable => VideoUnavailable + AudioUnavailable;
+    public int MediaDone => MediaFinished + MediaUnavailable;
     public int MediaTabCount => VideoTabCount + AudioTabCount;
+    public int PopupQuizCount { get; set; }
+    public bool PopupQuizClosable { get; set; }
+    public string NonVideoType { get; set; } = "";
+    public bool NonVideoComplete { get; set; }
+    public bool HasPageNextButton { get; set; }
+    public string LessonSignature { get; set; } = "";
     public int DocumentCount { get; set; }
     public bool DocumentComplete { get; set; }
     public double Duration { get; set; }
