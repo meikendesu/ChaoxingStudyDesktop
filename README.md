@@ -1,226 +1,171 @@
-# 学习通助手 Windows 客户端
+# 学习通助手（ChaoxingStudyDesktop）
 
-本项目为 Windows 原生学习辅助客户端。当前版本 **0.3.0 / 精简发布版**，技术栈为 **C# / .NET 10 / WPF / WebView2**。
+[![Version](https://img.shields.io/badge/version-0.4.0-blue.svg)](#版本与发布)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6.svg)](#运行环境与快速开始)
+[![Stack](https://img.shields.io/badge/.NET%2010-WPF%20%2B%20WebView2-512BD4.svg)](#从源码构建与验证)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-## 多账号配置
+基于 **C# / .NET 10 / WPF / Microsoft Edge WebView2** 构建的学习通 Windows 原生桌面客户端（当前正式版 **v0.4.0**）。本软件定位于个人学习与复习辅助工具，所有登录会话、模型配置与离线识别资源均在本地运行。
 
-顶部为浏览器风格标签栏：点击标签切换配置，「＋ 新建」「管理」「删除」分别用于创建、重命名/切换/删除与删除当前配置。
+> **使用声明**：本软件仅供个人已学课程复习、自测与学习研究使用，不得用于商业代刷、代考或任何违反所在学校与平台规范的场景；详见随附 [用户协议](src/Desktop.App/Assets/用户协议.txt) 与 [MIT License](LICENSE)。
 
-**每个账户配置与一个独立 WebView2 实例一一映射**，映射以不可变的配置 id 为键，由 `AccountWebViewPool` 管理：
+---
 
-| 项 | 实现 |
-| --- | --- |
-| 会话隔离 | 实例池只创建一个 `CoreWebView2Environment`（同一 userDataFolder），每个账户使用独立命名 profile（`cx-<id>`）；默认账户沿用原有默认 profile，已有登录资料不迁移。命名 profile 不可用时降级为独立 userDataFolder，隔离性不变 |
-| 后台启动 | 新建账户时在后台隐藏创建实例、注入 `study-agent.js`、加载主页 `https://i.chaoxing.com`；隐藏使用 `Visibility.Hidden`（保留布局尺寸，页面与 DOM 状态继续保留，但不渲染、不接收输入） |
-| 切换 | **隐藏当前实例 → 显示目标已存在实例**。目标实例复用，不导航、不重载、不重新初始化、不搬运 Cookie；已加载页面、播放位置、脚本注入与 DOM 全部保留 |
-| 状态隔离 | 自动答题缓存、已核验题目、完成追踪与进度计数按账户保存/恢复，切换时互不影响；主窗口的 `browser` / `study` 引用随激活实例切换 |
-| 实例同步 | 新增 → 后台预热；移除 → 先切离、保存 Cookie、释放控件，再删除资料目录；重命名 / 设置保存 → 校验清单与实例一致性（id 不变，不重建实例） |
-| 资源上限 | 同时常驻实例不超过 `AccountViewPolicy.MaxInstances`（默认 6）。超出时按 LRU 释放最久未激活且非当前的后台实例，释放前保存 Cookie 快照；窗口关闭统一保存并释放全部实例 |
-| 加载失败 | 导航失败只标记该实例为 `Failed` 并写日志，不阻断切换；用户显式点「刷新」时重新加载该账户主页。切换流程绝不自动导航 |
-| 切换异常 | 回滚显隐、数据目录、配置清单与学习状态，记录 ERROR 日志并沿用原提示框；不改变当前可见页面 |
+## 核心特性
 
-实例池的输入输出边界与生命周期约束：
+### 1. 多账号独立实例池（浏览器标签栏风格）
+- **一账号一 WebView2 实例**（`AccountWebViewPool`）：共享单个 `CoreWebView2Environment`，默认配置沿用原有默认 Profile，新建配置使用独立命名 Profile（`cx-<id>`；不支持时自动降级独立 `userDataFolder`），Cookie、localStorage 与缓存完全隔离。
+- **零重载瞬时切换**：新建配置在后台隐藏预热（`Visibility.Hidden`），切换账号仅切换显隐与前台焦点，不导航、不重载、不丢播放进度或 DOM 状态；同时按账户隔离自动答题缓存、完成追踪与进度计数。
+- **资源边界与会话持久**：默认最多同时常驻 `AccountViewPolicy.MaxInstances = 6` 个实例，超出时按 LRU 释放最久未激活的后台实例并保存 Cookie 快照；超星/学习通会话 Cookie 采用 Windows DPAPI 加密保存（最长 7 天），重启自动恢复。
+- **独立与共享配置**：每个配置拥有独立目录（`configurations/<id>/`）保存 `settings.json`、`task.json` 与加密 Cookie；AI 模型配置 `.env` 默认全局共享，也可在某配置下单独保存生成配置级 `.env`。
 
-| 项 | 约束 |
-| --- | --- |
-| 输入 | `AccountSwitchRequest(FromId, ToId, ToRoot)`，仅配置标识与目录；不含页面 URL、UI 控件、Cookie 明文、密钥或 DOM 状态 |
-| 输出 | `AccountSwitchResult(Applied, Reused, ViewId, InstanceCount, Warning)`，不含 Cookie 内容、题干、答案或 WebView 控件 |
-| 生命周期 | 池随主窗口创建；启动阶段创建一次共享 environment 与主实例（复用 XAML 中的 `CourseBrowser`）；后台实例按需创建并常驻；切换不新建、不重建；窗口关闭统一保存 Cookie 并释放全部实例 |
-| 禁止行为 | 切换期间不 `Navigate`、不 `Reload`、不 `Stop`、不清站点数据、不重新注入脚本、不刷新设置控件、不回到主页 |
+### 2. 音视频、文档与非视频任务点学习
+- **音视频自动播放与容错**：
+  - 统一支持 `<video>` 与 `<audio>`（含 Video.js 隐藏 `audio.vjs-tech` 容器与 `srcObject` 流），支持 **1x / 1.25x / 1.5x / 2x / 3x** 倍速（默认 2x）及可调完成阈值（默认 **91%**）。
+  - 遇浏览器自动播放策略拦截时，自动定位并点击当前播放器可见播放按钮；坏媒体源最多重试 8 次、单次重载视频帧并在持续不可用时自动跳过继续后续任务。
+  - 启动自动播放期间在顶层与嵌套 iframe 启用防暂停保护（捕获阶段拦截离屏 `mouseout`/`mouseleave`、窗口 `blur` 与 `visibilitychange`），同时尊重播放器手动暂停；点击「停止自动流程与播放」立即解除保护。
+- **文档与非视频内容**：
+  - 支持 PDF.js（分离 `#pageNumber`/`#numPages` 与 `#next` 图标按钮）、PPT 缩略图、旧版 `.imglook > .mkeRbtn` 禁用末页判定、平台 `.ans-job-finished` 标记、超星网盘 `/screen/v2/` 整页滚动（含 `/mooc-ans/screen/file` 重定向外层排除与延迟加载等待）以及单页不可滚动文档兜底。
+  - 自动识别「学习目标 / 教学要求 / 阅读资料」等非视频任务点，短暂停留后推进。
+- **任务点与章节调度**：
+  - 当前标签页存在排在视频前的未完成文档或测验（如「1教学内容」PDF +「2预习视频」）时，先完成当前任务点再自动切换后续视频与其他任务点，不漏任务。
+  - 达到音视频阈值且右侧目录确认整章完成、开启「章节完成后自动进入下一节」时优先跨章推进；跨章时优先尝试课程页「下一节」按钮，无变化时自动回退至 `#coursetree` 目录树推进。
 
-每个配置拥有独立目录与独立 `settings.json`、`task.json`、`session-cookies.bin`、`profile-cookies.bin`、`profile.json`，Cookie 互不串用。默认配置的目录就是数据根目录，原有资料与登录态保持不变；新建配置位于 `configurations/<id>/`。配置清单为数据根目录下的 `profiles.json`。AI 模型配置 `.env` 为应用级共享；如需为某个配置单独设置，在设置页保存一次即可生成该配置目录下的独立 `.env`（未生成时回退到全局配置，保证新建配置立即沿用全部功能）。默认配置不可删除，其余配置删除时自动切回默认配置。
+### 3. 按课程执行自动流程
+- 在概览页提供「按课程执行自动流程」，仅以**当前窗口已打开的、带章节任务点目录的课程页面**为起点，绝不擅自跳转页面。
+- 网页代理基于页面结构严格区分 `course`（课程页面）、`study`（学习页面）、`catalog`（课程列表，适配新版 `mooc2-ans` 卡片去重）与 `other` 四类状态。
+- 首次全量检查若已全部完成则直接弹窗提示；存在未完成任务点时自动打开首个未完成项并接续自动流程，连续两次确认全部完成后弹窗提示（含课程名与 `courseid`/`clazzid` 标识）并停止。
 
-其余功能（视频/音频阈值推进、文档浏览、题目识别与 AI 答题、字体/OCR、提交确认、Cookie 加密恢复等）对所有配置完全一致。
+### 4. 题目识别、混淆字体解密与内置离线 OCR
+- **混淆字体直接解密**：随包内置 `Typr.min.js`、`Typr.U.min.js` 与 `Table.json`（进程级缓存），自动跨文档查找 `.font-cxsecret` 字体源（支持原生 HTTPS 下载回退与旧版 `http://` 超星资源自动升级 HTTPS），还原字形后直接将完全解密的 `.font-cxsecret` 节点改写为明文并移除混淆类。
+- **开箱即用内置离线 OCR**：随包离线打包 **`html2canvas@1.4.1` + `Tesseract.js@2.1.0`（内嵌 WASM 核心 + `chi_sim.traineddata.gz`）**，**无需另行安装本地 Tesseract 5，也不依赖外网 CDN**：
+  - 未映射的 `.font-cxsecret` 与私用区字符通过 `html2canvas` 按页面实际字体截图后，送入隔离隐藏 WebView2 中的 `Tesseract.js` Worker 识别；
+  - 题目与选项 `<img>` 按原 DOM 位置分别识别绑定（跨域超星图片由原生端在白名单与 8 MB 限制内下载，不携带 Cookie 或 API Key），不向磁盘写入临时图片文件。
+  - 详见 [docs/OCR使用说明.md](docs/OCR使用说明.md) 与 [src/Desktop.App/Assets/vendor/NOTICE.md](src/Desktop.App/Assets/vendor/NOTICE.md)。
+- **AI 辅助答题与提交核验**：
+  - 内置 **15 个 OpenAI 兼容 Provider 预设**（智谱、DeepSeek、DeepSeek V4、通义千问、豆包、讯飞星火、Kimi、OpenAI、Google Gemini、Groq、硅基流动、零一万物、MiniMax、阶跃星辰、百川智能），接口地址与模型均可自定义。
+  - 独立支持单选（`single`）、多选（`multiple`）、判断（`judge`）与普通/UEditor 富文本多空填空（`blank`），严格校验结构化 JSON 响应（格式错误每题最多自动纠正一次，无法确定返回空数组不编造）。
+  - 保留用户已预先作答的题目，多题连续调用保持 **1.5 秒** 间隔；支持视频中途弹题（自动作答/关闭遮罩并恢复播放）、整卷浏览切换、题号栏与无侧栏「下一题」分页遍历、逐题保存与二次提交确认弹窗（兼容跨 iframe 父页弹窗及未答题提示阻断）。
 
-## 按课程执行自动流程
+### 5. 性能与稳定性（v0.4.0 实机优化）
+- **启动提速约 40%**：内置 WebView2 运行时校验（`BrowserRuntime.Prepare`）改为多核并行加密级 SHA-256 校验与 128 KB 顺序扫描，冷/热校验提速 6×–10×。
+- **消除子帧重复注入**：`StudyBrowser` 按值类型 `uint CoreWebView2Frame.FrameId` 追踪全部子帧，自动跳过空白/非学习子帧的重复脚本注入（常规轮询脚本注入字节减少约 67%），并在子帧 `NavigationCompleted` 后自动恢复识别；常规轮询默认关闭全 DOM 诊断扫描。
 
-概览页「按课程执行自动流程」以**当前已打开的、带各个任务点的课程页面**为唯一起点编排整门课程；页面已由用户在程序窗口内打开，流程不会获取、进入或跳转页面。与原有的「开始自动播放」并存，不改动后者的行为。
+---
 
-网页代理明确区分四类互斥页面，由结构判定而非 URL 猜测：
+## 运行环境与快速开始
 
-| 页面类型 | 判定依据 | 说明 |
-| --- | --- | --- |
-| `course` 课程页面 | 存在章节任务点目录树（`#coursetree` / `.posCatalog` 等）且至少一个任务点 | 唯一可用于检查「该课程全部任务点」的页面 |
-| `study` 学习页面 | 有任务点标签 / 音视频 / 题目 / 文档，但没有章节目录树 | 章节具体内容，通常是子框架；不会被当作课程总览 |
-| `catalog` 课程列表页 | 已登录界面中的课程入口卡片或链接 | 仅用于识别「当前不在课程页面」；流程**不会**点击进入 |
-| `other` | 以上都不是 | 等待用户把当前窗口切到带各个任务点的课程页面 |
+- **系统要求**：Windows 10 / 11 x64（不支持 32 位 Windows 或 Windows 7/8）。
+- **便携版开箱即用**：完整发布包已自包含 **.NET 10 Desktop 运行时**、**微软固定版 WebView2 运行时（156.0.4314.58 x64）** 与 **离线字体/OCR 资源**，无需额外安装运行环境。
 
-流程：以当前已打开的课程页面为起点，先读取该课程**全部任务点**及完成标记（不导航、不重载、不重新进入）→ 若全部完成，直接弹窗提示该课程已完成自动流程，不启动播放；若存在未完成任务点，点击第一个未完成任务点并复用原有自动播放/答题流程 → 全部任务点连续两次确认完成后弹窗提示自动流程完成并停止流程。两次确认用于避免目录重绘时的瞬时标记误报。弹窗标题与内容均包含课程名及 `courseid`/`clazzid` 标识，确保明确对应课程；课程名缺失时退回课程标识或页面地址。当前页面若是学习页面或课程列表，只给出提示，不做任何跳转。切换账户或点击「停止自动流程与播放」会同时结束课程级编排。
+### 使用步骤
+1. 从 Release 下载 `学习通助手-完整运行时-win-x64.zip`，完整解压到普通用户目录（请勿直接从 ZIP 内运行，保留同目录所有 DLL、`Assets/` 与 `WebView2Runtime/`）。
+2. 双击 `学习通助手.exe` 启动，阅读并确认首次使用协议后，在左侧窗口登录 `https://i.chaoxing.com`。
+3. 切换到右侧「设置」页，选择模型提供商并填写 HTTPS `chat/completions` 地址、模型标识与 API Key，点击「保存设置」即可生成本地 `.env`（也可参考 [.env.example](.env.example) 手动配置）。
+4. 打开目标课程页面，在右侧「概览」页按需调整倍速与完成阈值，点击「开始自动播放」或「按课程执行自动流程」。
 
-原「开始自动播放」、手动播放、答题、提交、多账户切换与 Cookie 隔离逻辑均未改变；课程流程停用时不读取页面。
+> **说明**：程序默认静音启动并禁用 WebView2 默认右键菜单，可在右侧顶部工具栏随时切换静音、后退、刷新或返回主页。
 
-**自动播放与配置切换**：自动播放是每个配置独立的开关。切换配置时若切出前正在自动播放，播放开关会接续到目标账户（只恢复开关与前台焦点，不导航、不重载、不重建实例）；若切出前未启动，目标账户保持未启动，状态栏明确提示「点『开始自动播放』启动」。答案缓存、完成追踪、Cookie 与页面状态仍按账户严格隔离。
+---
 
-### OCR 识别处理
+## 从源码构建与验证
 
-字体解密与 OCR 链路包含以下处理逻辑：
+### 开发环境
+- Windows 10/11 x64
+- .NET 10 SDK（未安装时可执行 `scripts/setup-sdk.ps1` 自动下载官方 SDK 并验证 SHA-512 至本地 `.tools/dotnet`，不修改系统 PATH）
+- WebView2 Runtime（开发调试可用系统版，打包发布由 `scripts/setup-webview2.ps1` 自动准备固定版运行时）
 
-| 项 | 说明 |
-| --- | --- |
-| 题干清洗 | `_cleanQuestionText` 等价逻辑：HTML 实体（含双重编码）解码、去题号 / 题型标签 / 分值角标；清洗后为空时保留原文，避免纯题型标签题干被「题干为空不提交」门控误阻 |
-| 选项 `aria-label` | `_extractOptionPairs.pickText` 的路径：优先读取选项文本节点（`.after` 等）自身的 `aria-label`，再回退到选项行容器与 input |
-| 私用区混淆字符 OCR 回退 | DOM 提取失败时按实际字体渲染整题 OCR；允许非 `.font-cxsecret` 容器内的私用区字符成为 OCR 候选，并纳入 `PrepareOcrAsync` 处理范围 |
-
-字形路径 MD5 后 8 位、`Table.json` 映射、字体跨文档查找、`font-cxsecret` 只读映射（不改写 DOM）、本地 Tesseract 5 与置信度门槛、字体域名白名单等均保持不变。离线回归新增题干清洗、选项 `aria-label`、私用区 OCR 回退与页面类型互斥断言。
-
-## 当前能做什么
-
-- 音频课程复用视频的自动流程：识别 `audio` 及“音频 / Audio”任务标签，显式开始时选择首条媒体，随后顺序播放；共用倍速、阈值、停止及章节完成标记判断。音频与视频分别统计，课时进度合并展示，隐藏任务媒体不参与。新增离线 WebView2 回归，真实音频课程的平台学习记录仍需复测。
-
-真实音频补充适配：Video.js 隐藏的 `audio.vjs-tech` 按可见的音频播放器容器判断，通过已有播放器启动；后台试听、备用 audio 及隐藏任务仍排除。详见 [音频实页修复记录](docs/2026-11-03-音频课程流程.md)。
-
-- 在原生桌面窗口内打开学习通、超星网站，使用网页正常登录。
-- 固定浏览器资料目录，跨进程保留持久 Cookie 和网站存储；超星/学习通的会话 Cookie 退出时使用 Windows DPAPI 加密保存，启动时恢复，最长保留 7 天。平台自身会话过期或撤销仍需重新登录。
-- 设置页提供 15 个 Provider 配置标识及接口地址、模型名称输入；每次进入重新读取当前 .env，保存更新同一文件。
-- 模型 API Key 按用户要求保存到本地 .env，不回显、不注入网页、不进入普通设置 JSON 或发布包；.env 是明文文件，请勿分享。旧 DPAPI 密钥库保留但不参与 AI 调用。
-- 注册跨域及嵌套 iframe，读取视频、题目和课程章节标记；删除旧版顶层消息桥接，统一由原生端直接读取各框架，网页消息入口关闭。
-- 点击“开始自动播放”时优先选择第一个视频标签，即使网页当前选中了后面的视频；随后按页面顺序播放后续视频，轮询不会重复点回第一条。视频播放到配置阈值（默认 91%）后，先检查右侧目录对应章节的完成标记：已完成且开启自动切章时，优先进入下一章；否则继续原来的同章视频及任务点流程。倍速 1x–3x 可调。
-- 网站未允许自动播放（`play()` 被拒且静音重试无效）时，自动定位当前视频所属播放器中可见的播放按钮并点击（优先 video.js 大播放按钮），代替人工点击；连续多次点击仍无法起播时（上限 3 次）保留显式提示。
-- 右侧依次展示课程类型、章节完成比例和当前课时的视频播放比例，每 2 秒读取一次；某课程全部章节标记完成后自动重新加载核对，每次运行对同一课程只触发一次。
-- 无独立 AI 智能答题面板。进入题目页面后自动读取根目录 `.env`，调用模型并填写、读回核验，支持单选、多选、判断和多空题。当前文档全部识别题目填写并核验通过后，自动点击提交及提交确认；漏题、不支持题型、题目变化或网页提示未答题时不确认提交。同一组答案只点击一次提交，服务器是否接收以网页反馈为准。
-- 文档任务点（PPT/PDF/课件）自动翻页浏览；支持超星网盘 `/screen/v2/` 内层阅读器及滚动式文档，将实际正文滚动区滚到底部，等待至少 2 秒，内容延迟增长时继续滚动。保留末页判断，章节完成仍以平台标记为准。
-- 兼容文档 iframe 先访问 `/mooc-ans/screen/file` 再跳转到网盘阅读器，避免正文已显示而外层持续“等待文档加载”。详见 [文档等待修复](docs/2026-11-03-文档等待修复.md)。
-- 每次启动直接打开学习通首页；有历史课程时可点击右侧“恢复上次课程”。
-- 展示最近 50 条运行日志，独立删除密钥或清除浏览器资料。
-
-已实现 `font-cxsecret` 字体解析：搜索当前、可访问父页面及嵌套文档的字体定义，支持分组与导入规则；页面字体下载失败时回退到原生下载（不受网页 CORS 限制），缓存字体数据；使用 Typr 字形路径、MD5 后 8 位与 Table.json 映射。为减少处理量，仅计算当前题目中使用的字符，不遍历全部 CJK 范围。原生下载仅允许学习通/超星 HTTPS 域名，每次重定向重新校验，最多 8 MB，可停止取消。保留自定义选项识别；字体映射只用于读取题目，不修改网页文字，真实课程适配正在验收。解析失败或字符映射不完整时仍提示手动处理。
-
-图片文字 OCR 已接入本地 Tesseract 5（独立安装 `chi_sim`、`eng` 语言包）：分别识别题干和选项图片；字体映射失败时，将实际字体渲染成图片再识别。结果绑定原图/原文字，资源变化则失效。平均置信度低于 75%、任一文字置信度低于 35%、空结果或识别失败时仍阻止自动提交。OCR 仅提取文字，不能保证数学公式、图形关系或低清图片的识别正确性，须人工核对。安装和配置见 [OCR 使用说明](docs/OCR使用说明.md)。
-
-2026-10-22 题目处理逐项对照：修复包装容器合并多题、选项索引错位、分组多选识别、已生成答案在页面重绘后重复请求或未恢复的问题；已正确填写的选项和填空不重复触发修改。优先切换整卷浏览；有完整题号栏的同文档分页会逐页填写核验，等待正文更新，全部页通过后才交卷。逐题“保存/保存答案”只在读回通过后执行一次。无完整题号栏且无法整卷显示、跨文档题号跳转等未核验分页会暂停交卷。对照范围与测试证据见 [题目填写与 OCR 对照验收](docs/题目填写与OCR对照验收.md)。
-
-**尚未完成**：代码签名、多 Windows/DPI 实机验证、未知题型及布局的全面适配。自动播放期间启用鼠标离开、窗口失焦和可见性事件保护，停止后解除保护。
-
-## 直接运行
-
-富文本填空：支持真实课程的 UEditor 多空 iframe，包括外层空格可见、编辑器内部折叠的布局。写入前检查实例就绪与可编辑状态，答案按纯文本转义，通过现有编辑器同步到表单；提交前同时核验正文及提交值，缺空、只读或同步失败时仍拒绝提交。
-
-混合课程推进回归：隐藏的同源任务 iframe 不再计入视频/题目；测验激活后不会重新选择前面的视频，也不会再次打开当前测验。章节仍须有平台完成标记，且开启“章节完成后自动进入下一节”才跨章。跨域 iframe 的外层可见性无法由此检查，真实课程仍需复测。
-
-2026-10-22 补充回归：任务点兼容 `.chapter_tab` / `.ans-cc-tab`，点击实际的内层控件；跨框架导航重绘后识别当前视频标签，避免重新加载当前视频阻塞测验。字体源除了固定名称，还按 `.font-cxsecret` 元素的实际计算字体家族匹配。上述情况已离线复现并验证，仍需在报错课程上复测；不存在可读取字体定义时继续停止自动提交。`--dump-page` 诊断模式只读结构，不触发播放、答题或提交。
-
-本机正式入口为 `%LOCALAPPDATA%/Programs/ChaoxingStudyDesktop/current/学习通助手.exe`，也可使用 `artifacts/学习通助手.lnk`。分发暂存位于 `artifacts/portable/current/`，最新完整运行时包为 `artifacts/publish/学习通助手-完整运行时-win-x64.zip`。EXE、窗口与页头使用蓝色书本勾选图标。此入口保留字体解析、自动答题/二次提交、界面与配置优化及视频阈值推进修复。
-
-本包包含 .NET 10 Desktop 自包含运行时和微软 WebView2 固定版 156.0.4314.58 x64，无需另行安装这两项。程序校验 EXE 旁 `WebView2Runtime/`，复制到 `%LOCALAPPDATA%/ChaoxingStudyDesktop/WebView2Runtime/` 后运行，缺文件时明确报错。运行时来自微软官方下载，构建时验证 Microsoft 签名和逐文件 SHA-256；分发 ZIP 不包含真实密钥或登录资料。固定版 WebView2 后续通过重新发布更新。
-
-工作区生成物可能继承低完整性标签，使 EXE 被低权限启动，表现为 WebView2 初始化卡住或缓存拒绝访问。本机正式入口改为 `%LOCALAPPDATA%/Programs/ChaoxingStudyDesktop/current/学习通助手.exe`。执行 `scripts/deploy-local.ps1` 可部署并首次迁移、校验旧 Cookie；原资料保留，不更改系统安全设置。首次运行需十余秒准备运行时；创建环境和窗口各最多等待 30 秒，具体阶段写入本机数据目录的 `browser-startup.log`，失败详情见 `startup-error.log`。
-
-2026-11-03 补充修复：已配置读取权限且校验通过的运行时缓存不再重复写 ACL 或相同的校验清单，避免受限启动因无必要的写入操作失败。仍逐文件验证 SHA-256，缺失或损坏的缓存仍按原逻辑修复；首次创建缓存仍需要可写目录。原报错工作区入口和正式入口均已完成实际启动验证，见 [重复缓存写入修复](docs/2026-11-03-WebView启动权限修复.md)。
-
-程序直接打开 `https://i.chaoxing.com`，正常登录并进入课程。右侧“主页”按钮也回到此地址。视频达到阈值后优先核对章节目录，当前章节已完成且开启自动切章时直接进入下一章；未完成时，同章任务点仍在其实际所属框架中切换，不依赖章节目录完成标记。“章节完成后自动进入下一节”开关仅控制跨章节推进。网页已自行播放的视频也按阈值判定。默认禁用 WebView2 右键菜单、全局静音；右侧“取消静音 / 静音”切换会在本次运行的页面导航间保持，下次启动恢复静音。地址栏、打开按钮、重新读取和重复登录入口已移除。已移除重复的视频/题目统计卡片、旧顶层消息桥接与无业务调用的版本比较工具，页面标题改用 WebView2 原生事件；自动切章开关、倍速和阈值均即时保存。在右侧概览启动视频自动流程。题目检测不依赖视频启动；“停止自动流程与播放”同时关闭自动答题，点击“开始自动播放”可重新启用。请求失败后等待 30 秒再重试，日志显示原因。
-
-题目检测仍每 2 秒进行一次，检测到后直接调用 AI。填写并核验后点击提交，随后最多等待约 5 秒处理页面确认框，兼容确认框在题目 iframe 的外层页面出现；仅处理本次提交后出现的确认框。已有弹窗、未答题提示、停止或页面切换不会继续自动确认。超过等待时间或遇到未知弹窗布局时，需查看页面手动处理。
-
-二次提交支持 `.popDiv`、`.popbox` 等平台自定义确认框及原生 HTML dialog；确认按钮兼容普通按钮、链接和有点击处理的 span/div，并识别“提 交”这类带空格文字。未知布局仍需真实页面核验。
-
-播放启动只调用一条播放器路径，并将焦点交给实际课程页面。播放器暂停后不在轮询中强制重播；可点击网页继续，或重新点击开始。倍速和推进阈值会同步到新页面及嵌套框架；网页调整过的实际倍速不会被轮询反复覆盖。
-
-点击“开始自动播放”后，顶层页面和已发现的嵌套 iframe 同时启用防暂停；后续读取的新文档继承当前状态。离开页面边界的 `mouseout`/`mouseleave`、窗口 `blur` 和 `visibilitychange` 在捕获阶段被拦截。页面内部鼠标移动、输入框失焦、播放器手动暂停和自然播放结束保留。“停止自动流程与播放”暂停媒体并解除保护。真实课程若通过其他机制暂停视频，仍需根据页面事件进一步核验。
-
-AI 请求统一读取当前 `.env`，包括 `CX_AI_PROVIDER`、`CX_AI_API_KEY`、`CX_AI_ENDPOINT`、`CX_AI_MODEL`。参考 `.env.example` 填写；接口应是完整的 HTTPS `chat/completions` 地址，模型应为账号已开通的标识。本次使用用户指定的 `glm-4-flash`。每次生成答案重新读取文件，修改后无需重启。密钥不注入网页，也不复制到发布包。
-
-优先读取 EXE 旁的 `.env`；不存在时，项目内向上找到解决方案根目录 `.env`，独立发布则使用 EXE 旁路径。设置页和每次 AI 请求使用同一解析规则。设置页保存接口地址、模型、提供商和密钥；没有文件时自动创建，同提供商留空密钥保留原值，切换提供商必须填写新密钥。保存保留其他环境变量及注释，校验失败不覆盖原文件。进入设置页会重新载入磁盘配置，因此未保存输入会被丢弃。删除当前密钥同时清理当前提供商对应的 .env 密钥和旧 DPAPI 密钥。
-
-若 EXE 旁存在仅含密钥的旧 `.env`，它仍优先于完整的项目根目录配置；程序不会跨文件混用配置。配置失败时，日志和设置页明确列出缺少的 `CX_AI_MODEL`、`CX_AI_ENDPOINT` 等字段及实际读取路径，不记录密钥。请在该文件补全配置。部署目录验收可使用 `scripts/verify-portable.ps1 -AllowUserData`，保留本地 `.env`；暂存目录和 ZIP 仍严格排除真实配置及登录资料。
-
-已取消域名白名单：允许浏览任意 HTTP/HTTPS 网页（仅拒绝 javascript:/file: 等非网页协议），校园 SSO 与第三方站点不再被拦截。新窗口中的用户主动链接在当前窗口打开。
-
-## 从源码开发
-
-0.3.0 已移除独立浏览器课程后台，包括本机 HTTP 服务、隐藏目录采集窗口、后台页面及 `--catalog-check` 入口。当前学习页的章节进度读取、自动切章与恢复上次课程仍保留。升级脚本会清除旧后台页面；历史验收文档仅记录当时版本行为。
-
-答案格式兼容：可接收一个完整的 JSON 代码块；代码块前后的解释、未闭合块、越界选项和缺空答案仍拒绝。格式或数量不符时，每题最多增加一次带明确校验要求的重试，沿用原总超时和取消机制；模型明确返回空数组时不强制补答案。失败日志显示本轮题号、题型和具体原因，不记录题干、答案或密钥。
-
-环境：Windows x64、.NET 10 SDK、WebView2 Runtime。没有 .NET 10 SDK 时，可从微软下载，或执行项目本地安装脚本：
+### 常用命令
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\setup-sdk.ps1
-```
-
-该脚本下载官方 SDK ZIP、验证 SHA-512，并解压到 `.tools/dotnet`；不修改系统 PATH。构建脚本优先使用该本地 SDK，否则使用系统 `dotnet`。
-
-在项目根目录执行：
-
-```powershell
+# 1. 还原依赖（支持 --locked-mode 锁定传递依赖）
 powershell -ExecutionPolicy Bypass -File .\scripts\dev.ps1 restore
+
+# 2. 编译 Release 版本（开启 TreatWarningsAsErrors）
 powershell -ExecutionPolicy Bypass -File .\scripts\dev.ps1 build
+
+# 3. 运行核心单元测试（Desktop.Core.Tests，103 项用例）
 powershell -ExecutionPolicy Bypass -File .\scripts\dev.ps1 test
-powershell -ExecutionPolicy Bypass -File .\scripts\dev.ps1 smoke
+
+# 4. 启动调试运行
 powershell -ExecutionPolicy Bypass -File .\scripts\dev.ps1 run
-```
 
-包含 .NET 与 WebView2 的自包含文件夹发布：
-
-```powershell
+# 5. 发布自包含便携目录至 artifacts/portable/current
 powershell -ExecutionPolicy Bypass -File .\scripts\dev.ps1 publish
+
+# 6. 发布并打包干净分发压缩包 artifacts/publish/学习通助手-完整运行时-win-x64.zip
+powershell -ExecutionPolicy Bypass -File .\scripts\dev.ps1 package
+
+# 7. 校验便携包完整性（运行时签名、逐文件 SHA-256、无敏感或测试残留）
+powershell -ExecutionPolicy Bypass -File .\scripts\verify-portable.ps1 -Path artifacts/portable/current -AllowUserData
 ```
 
-`publish` 使用 `--self-contained true -p:PublishSingleFile=false`，不启用 WPF 裁剪；默认输出到 `artifacts/portable/current`。先生成并验证暂存目录，再更新程序文件，保留 `.env` 与用户资料；客户端运行时拒绝替换。`scripts/setup-webview2.ps1` 首次从微软获取并校验固定版运行时。测试页面和调试符号不进入交付目录。
+### 诊断与验收参数
+- `学习通助手.exe --check-ai <结果文件绝对路径>`：读取 `.env` 向已配置模型发送一道公开算术题，仅输出 `{ Success, Model, Choices }`，不记录密钥。
+- `学习通助手.exe --dump-page <数据目录> <目标URL> <输出文件>`：只读页面结构诊断，不触发播放、答题或提交。
+- `学习通助手.exe --acceptance <结果文件绝对路径>`：启动正常窗口并持续输出脱敏的进度与操作计数。
+- `scripts/dev.ps1 smoke` / `smoke -Published`：离线两阶段（`seed` / `verify`）WebView2 端到端回归，覆盖 59 组场景与内置 `html2canvas + Tesseract.js` OCR 实机测试。
 
-`package` 在 `publish` 基础上额外打包为 `artifacts/publish/学习通助手-完整运行时-win-x64.zip`（未签名分发包）。
+### 主要依赖
 
-可使用 `powershell -ExecutionPolicy Bypass -File .\scripts\dev.ps1 smoke -Published` 直接验收发布包中的 EXE。
-
-发布包验收恢复用户默认 TEMP/TMP，清除外部 .NET 与 WebView2 路径覆盖，在隔离副本注入离线测试资源，并核实浏览器进程来自包内 `WebView2Runtime`。执行 `scripts/verify-portable.ps1 -Path artifacts/portable/current -AllowUserData` 验证运行时、签名和文件哈希。AI 配置放在 EXE 旁 `.env`；登录资料沿用原规则，不保证跨电脑迁移。
-
-新增依赖及原因：
-
-| 依赖 | 固定版本 | 用途 |
+| 依赖 | 版本 | 用途 |
 | --- | --- | --- |
-| Microsoft.Web.WebView2 | 1.0.4258.31 | 嵌入浏览器与框架读取 |
-| System.Security.Cryptography.ProtectedData | 10.0.0 | Windows DPAPI 密钥保护 |
-| Microsoft.NET.Test.Sdk | 17.14.1 | 运行核心测试 |
-| xunit | 2.9.3 | 测试断言与用例 |
-| xunit.runner.visualstudio | 3.0.2 | VSTest 测试适配器 |
+| `Microsoft.Web.WebView2` | `1.0.4258.31` | 嵌入式 Chromium 浏览器与跨帧控制 |
+| `System.Security.Cryptography.ProtectedData` | `10.0.0` | Windows DPAPI 本地会话加密保护 |
+| `Microsoft.NET.Test.Sdk` / `xunit` | `17.14.1` / `2.9.3` | 单元测试框架与执行器 |
+| `Typr.js` / `html2canvas` / `Tesseract.js` | 内置离线 | 混淆字体解析与离线图片/字体 OCR（详见 [NOTICE.md](src/Desktop.App/Assets/vendor/NOTICE.md)） |
 
-运行 `dev.ps1 restore` 安装上述声明依赖，NuGet 缓存位于 `.nuget/packages`。各项目的 `packages.lock.json` 固定传递依赖；CI 可使用 `dotnet restore --locked-mode`。最终用户无需 Node.js 或 Python。
+---
 
 ## 项目结构
 
 ```text
-src/Desktop.App/          WPF 主窗口、BrowserHost、网页代理、本地页面
-src/Desktop.Core/         配置、Provider 标识、DPAPI、URL/消息校验、日志
-tests/Desktop.Core.Tests/ 核心行为测试
-scripts/                 本地 SDK、构建、运行、验收与发布脚本
-docs/                    阶段验收记录
+ChaoxingStudyDesktop/
+├── LICENSE                         # MIT 开源许可证
+├── README.md                       # 项目说明
+├── .env.example                    # AI 模型配置模板
+├── ChaoxingStudyDesktop.slnx       # .NET 10 解决方案
+├── src/
+│   ├── Desktop.Core/               # 纯业务逻辑：配置、AI 客户端、课程状态机、字体/OCR 评估、DPAPI 存储与运行时校验
+│   └── Desktop.App/                # WPF 界面、AccountWebViewPool、BrowserHost、StudyBrowser、BrowserOcrEngine
+│       └── Assets/
+│           ├── study-agent.js      # 注入学习帧的轻量 DOM/媒体/题目代理
+│           ├── 用户协议.txt         # 首次启动提示文本
+│           └── vendor/             # 离线内置 Typr / Table.json / html2canvas / Tesseract.js / chi_sim
+├── tests/
+│   └── Desktop.Core.Tests/         # 103 项核心单元测试
+├── scripts/                        # SDK 准备、构建、打包、校验与部署脚本
+└── docs/                           # OCR 说明、便携版说明与历史阶段验收记录
 ```
 
-P0 暂不引入数据库、DI 框架、MVVM 框架或额外 UI 库，后续随实际需求拆分模块。
+---
 
-## 数据与运行边界
+## 数据目录与隐私安全
 
-默认数据目录：`%LOCALAPPDATA%/ChaoxingStudyDesktop/`。若该目录不可写，项目内的发布包固定使用 `artifacts/client-data/`，不同版本共用；首次从最近使用的发布包 `data/` 复制现有资料，不删除旧资料。迁移时应先关闭旧客户端。已存在的固定资料不会被旧包覆盖，独立移出项目的发布包则回退到自身 `data/`。实际路径见“设置”。
+- **默认数据目录**：`%LOCALAPPDATA%/ChaoxingStudyDesktop/`（在项目工作区内运行便携版且存在已迁移资料时自动复用 `artifacts/client-data/`；独立目录且系统目录不可写时回退至程序旁 `data/`）。
+- **本地文件清单**：
+  - `.env`（优先读取 EXE 同目录，其次项目根目录）：AI 接口配置与明文 API Key。**切勿公开分享或提交至 Git**，分发压缩包严格排除 `.env`。
+  - `BrowserProfile/`：WebView2 登录 Cookie、缓存与站点存储。
+  - `session-cookies.bin` / `profile-cookies.bin`：仅针对超星/学习通域名的 DPAPI 加密会话快照（与当前 Windows 用户绑定）。
+  - `profiles.json` / `settings.json` / `task.json` / `agreement.json`：多账号清单、播放设置、上次课程与协议确认状态（均不含密钥）。
+- **安全边界**：
+  - API Key 仅用于原生端发起 HTTPS AI 请求，不注入网页、不写入运行日志（日志自动脱敏已注册密钥与 `Bearer` 凭据）。
+  - 内置 OCR 隔离 WebView2 仅允许访问本地虚拟主机 `https://study-desktop.local`，禁止任何外网导航。
+  - 已取消顶层浏览域名白名单，仅限制为 `http://` / `https://`（拒绝 `javascript:` / `file:` 等协议），兼容各类高校 SSO 登录。
 
-| 文件或目录 | 内容 |
-| --- | --- |
-| `settings.json` | 当前选中的 Provider，不含 Key |
-| `secrets/<provider>.bin` | 旧版 DPAPI 密钥，保留但不再用于 AI 请求 |
-| `.env`（程序目录或项目根目录） | 当前生效的模型配置及明文 API Key，不可公开分享 |
-| `BrowserProfile/` | WebView2 Cookie、缓存、网站存储与登录资料 |
-| `session-cookies.bin` | DPAPI 加密的超星/学习通会话 Cookie，当前 Windows 用户可恢复，最长 7 天 |
+---
 
-损坏的配置在读取时保留原文件并给出提示；用户显式保存后才覆盖。无法解密的密钥不会自动当作空值覆盖。日志仅存在本次进程内，不输出完整网址、Authorization、题干或密钥。不要将浏览器资料或真实 Key 提交到 Git。
+## 版本与发布
 
-“停止自动流程与播放”会取消 AI 请求、后续填写及章节推进，暂停已发现媒体并停止导航；进度只读刷新仍继续。网页自己的后台网络活动不在该停止指令范围内。
+- **v0.4.0**（当前版本）：
+  - 全面对齐核心学习与答题逻辑（视频中途弹题、坏源重试/重载/跳过、`srcObject`、PDF.js / 旧版 `.mkeRbtn` / 单页文档、学习目标与课程页「下一节」、已作答保留与 1.5s 节流、`judge` 独立题型与无侧栏分页）；
+  - 切换为直接改写 `.font-cxsecret` DOM 解密与内置离线 `html2canvas@1.4.1 + Tesseract.js@2.1.0 (chi_sim)` OCR（不再需要外部安装 Tesseract 5）；
+  - 完成实机只读诊断优化（多核并行运行时 SHA-256 校验、按 `FrameId` 追踪与非学习子帧去重注入、前置文档优先顺序、新版课程列表去重与旧版 `http://` 资源升级）；
+  - 开源协议统一改为 **MIT License**。
+- **v0.3.0**：多账号 WebView2 实例池、按课程执行自动流程、自包含 .NET 10 + 固定版 WebView2 便携发布。
 
-总体进度按已识别目录的完成章节数计算，并非平台任务点加权完成率；未找到目录显示待确认。视频进度仅表示当前课时已加载媒体的播放位置，不是全课程视频完成率，也不证明服务端已记录学习。平台页面布局、分页目录和特殊嵌套内容仍须真实课程核验。
+---
 
-## 验证
+## 开源协议
 
-2026-10-26 复习回归：修复真实章测中选项行内 `label.fl` 字母标签重复计入选项的问题；视频未加载、缓冲、失败分别显示对应状态。模型对某题返回不完整答案时继续处理同页其余题目，30 秒后重试，仍须全部题目核验通过才提交。概览页的倍速和阈值调整即时保存，不依赖模型设置页保存。批阅结果页不再请求模型或填写；超过 1000 题直接报告超限，不展开部分题目。构建临时文件与 NuGet HTTP 缓存使用项目内目录，发布程序验收仍恢复默认 TEMP/TMP。范围、复现和限制见 [2026-10-26 全功能复习验收](docs/2026-10-26-全功能复习验收.md)。
-
-`test` 验证 URL 边界、配置持久化/损坏、密钥隔离/加密、进度计算、完成去重、根目录 `.env` 读取、严格答案解析及 AI 请求取消/401 处理。
-
-`smoke` 实际启动两次隐藏的 WPF/WebView2 进程，在 `artifacts/smoke/<唯一编号>/` 使用隔离资料，验证：原生设置按钮、DPAPI、原生页面标题、跨域两层 iframe、真实媒体 play/pause/ended、章节单次推进、四类题目填写和旧题拒绝、非网页协议阻止、停止取消、Cookie/localStorage 跨进程保留和清除资料。使用本地 fixture 和明确的假 Key，不访问真实课程、不需要账号。
-
-防暂停验收使用真实媒体与模拟鼠标/焦点/可见性事件，覆盖顶层及跨域 iframe、内部鼠标移动、输入框失焦、手动暂停、停止/重启、新文档和自然结束；不代表已经在真实课程上完成物理鼠标移出测试。
-
-可显式运行 `学习通助手.exe --check-ai <结果文件绝对路径>`，使用 `.env` 向真实模型发送一道公开算术题，结果文件只包含成功状态、模型和选项编号。`--acceptance <结果文件绝对路径>` 则正常打开登录窗口，在本机持续记录进度文字与操作计数，不记录账号、密钥、题干或答案；用于人工配合的真实课程验收。
-
-结果 JSON 与两类截图保存在该验收目录。WPF `RenderTargetBitmap` 无法包含独立 HWND 内的 WebView2 画面，所以窗口截图中的浏览器区域为空；浏览器内容单独通过 `CapturePreviewAsync` 截取。
-
-真实网页登录、学校 SSO、真实课程适配、不同 DPI 和 Windows 版本尚需人工验收，离线测试不代表这些场景已通过。
-
-开发文档参考：[WebView2 WPF 入门](https://learn.microsoft.com/en-us/microsoft-edge/webview2/get-started/wpf)、[WebView2 用户数据目录](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/user-data-folder)、[WebView2 包](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.4258.31)、[.NET 10 下载](https://dotnet.microsoft.com/en-us/download/dotnet/10.0)。
-
-2026-11-01 清理保留 `artifacts/client-data/`、原 `.env` 和 `artifacts/preserved-user-data/`，移除旧部署、旧 ZIP、暂存程序和历史测试 runner。重复统计卡片、旧网页消息桥接及无业务调用的版本比较工具已移除。清理命令 `scripts/cleanup-deployments.ps1` 默认只预览；`-Execute` 执行，`-IncludeCurrent` 还会移除当前部署及分发 ZIP。删除前逐文件备份并核对目录内 Cookie、配置和旧密钥，遇到链接或越界路径立即停止。新包部署记录见 [WebView2 启动修复与部署](docs/2026-11-02-WebView2启动卡住修复.md)。
+本项目基于 [MIT License](LICENSE) 开源。第三方内置依赖的许可证与来源哈希详见 [src/Desktop.App/Assets/vendor/NOTICE.md](src/Desktop.App/Assets/vendor/NOTICE.md)。

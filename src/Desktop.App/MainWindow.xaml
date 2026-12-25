@@ -163,7 +163,7 @@
             </DockPanel>
         </Grid>
         <DockPanel Grid.Row="2" Margin="20,0" VerticalAlignment="Center">
-            <TextBlock DockPanel.Dock="Right" Text="0.3.0  /  Windows 原生客户端" Foreground="{StaticResource Muted}" FontSize="11" />
+            <TextBlock DockPanel.Dock="Right" Text="0.4.0  /  Windows 原生客户端" Foreground="{StaticResource Muted}" FontSize="11" />
             <TextBlock x:Name="StatusText" Text="正在准备…" Foreground="{StaticResource Muted}" FontSize="12" />
         </DockPanel>
     </Grid>
